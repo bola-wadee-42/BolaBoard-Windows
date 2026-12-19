@@ -48,7 +48,8 @@ jobs:
         run: |
           Copy-Item exe/settings.json dist/BolaBoard/settings.json
           $env:BOLABOARD_SMOKE_SKIP_MODEL = "1"
-          $p = Start-Process -FilePath dist/BolaBoard/BolaBoard.exe -ArgumentList "--smoke" -PassThru -Wait
+          $p = Start-Process -FilePath dist/BolaBoard/BolaBoard.exe -ArgumentList "--smoke" -PassThru
+          if (-not $p.WaitForExit(90000)) { Write-Host "smoke timeout, killing"; $p.Kill(); $p.WaitForExit() }
           Write-Host "smoke exit code: $($p.ExitCode)"
           if (Test-Path dist/BolaBoard/bolaboard.log) { Get-Content dist/BolaBoard/bolaboard.log }
           if ($p.ExitCode -ne 0) { Write-Error "smoke failed"; exit 1 }
