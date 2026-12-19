@@ -1019,6 +1019,86 @@ class SimpleDictation:
             self.typer.type_text(desired[i:])
         self.live_typed = desired
 
+    # -- selected-text editing via local Ollama/Qwen -----------------------
+    def edit_toggle(self):
+        with self.lock:
+            state = self.state
+        if state == "recording" and self.mode == "edit":
+            self.toggle()  # stop -> _finish handles edit mode
+            return
+        if state != "idle":
+            return
+        # Capture selection BEFORE recording: focus target, Ctrl+C, read.
+        self.typer.capture_target()
+        self.typer.ensure_target_foreground()
+        wait_modifiers_released()
+        old_clip = None
+        try:
+            old_clip = pyperclip.paste() if pyperclip else None
+        except Exception:
+            pass
+        self.typer.send_ctrl_key(0x43)  # Ctrl+C
+        time.sleep(0.25)
+        selected = ""
+        try:
+            selected = (pyperclip.paste() if pyperclip else "") or ""
+        except Exception:
+            pass
+        if not selected.strip() or selected == old_clip:
+            beep(self.settings, "error")
+            log("edit: no text selected")
+            if UI is not None:
+                UI.set_status("حدد نص الأول وبعدين دوس Ctrl+Alt+E وقول الأمر")
+                UI.show_main()
+            return
+        self.selected_text = selected
+        self.mode = "edit"
+        log("edit: captured {} chars, listening for command".format(len(selected)))
+        self.toggle()
+
+    def _ollama_transform(self, command, text):
+        """Returns transformed text, or None with a clear Arabic reason."""
+        import urllib.request
+        base = str(self.settings.get("ollama_url", "http://localhost:11434")).rstrip("/")
+        try:
+            with urllib.request.urlopen(base + "/api/tags", timeout=3) as r:
+                tags = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return None, ("تحرير النص محتاج Ollama شغال على اللاب (مجاني ومحلي). "
+                          "نزّله من ollama.com وبعدين شغّل: ollama pull qwen2.5:7b "
+                          "وسيبه شغال، وجرّب تاني.")
+        models = [m.get("name", "") for m in tags.get("models", [])]
+        model = str(self.settings.get("ollama_model") or "")
+        if not model:
+            model = next((m for m in models if "qwen" in m.lower()),
+                         models[0] if models else "")
+        if not model:
+            return None, ("Ollama شغال بس مفيش موديل. شغّل: ollama pull qwen2.5:7b "
+                          "وبعدين جرّب تاني.")
+        cmd = command.strip()
+        if any(k in cmd for k in ("ترجم", "translate")):
+            task = "ترجم النص التالي للإنجليزية" if "انجليزي" in cmd or "إنجليزي" in cmd \
+                else "ترجم النص التالي للعربية"
+        elif any(k in cmd for k in ("لخص", "اختصر", "ملخص")):
+            task = "لخّص النص التالي باختصار مع الحفاظ على المعنى"
+        elif any(k in cmd for k in ("صحح", "تصحيح", "املاء", "إملاء")):
+            task = "صحّح الأخطاء الإملائية والنحوية في النص التالي من غير ما تغيّر المعنى أو اللهجة"
+        elif any(k in cmd for k in ("رسمي", "مهذب")):
+            task = "أعد صياغة النص التالي بصيغة رسمية مهذبة"
+        else:
+            task = "نفّذ الأمر التالي على النص: " + cmd
+        prompt = (task + ". رد بالنص الناتج بس، من غير أي شرح أو مقدمة.\n\nالنص:\n" + text)
+        body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
+        req = urllib.request.Request(base + "/api/generate", data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                out = json.loads(r.read().decode("utf-8")).get("response", "").strip()
+        except Exception as exc:
+            return None, "Ollama ما ردش ({}) — اتأكد إنه شغال وجرّب تاني.".format(exc)
+        return (out or None), ("" if out else "الموديل رجّع نص فاضي، جرّب تاني.")
+
+
     # -- AI assistant by voice (Ctrl+Alt+A) + optional LLM cleanup -------
     def _ollama_model_or_problem(self):
         """(base, model, problem) — shared Ollama discovery."""
