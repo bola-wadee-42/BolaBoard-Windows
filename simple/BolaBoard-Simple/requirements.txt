@@ -1,0 +1,7 @@
+faster-whisper
+sounddevice
+numpy
+pynput
+pyperclip
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12==9.*; sys_platform == "win32"
