@@ -52,6 +52,12 @@ def _register_cuda_dll_directories():
     except Exception:
         pass
     roots.extend(p for p in sys.path if p)
+    # Frozen exe: also look in the user's own Python installs, where the
+    # nvidia pip packages from v1 already live on Bola's laptop.
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        roots.extend(glob.glob(os.path.join(
+            local, "Programs", "Python", "Python3*", "Lib", "site-packages")))
     seen = set()
     for root in roots:
         if not root:

@@ -32,17 +32,14 @@ jobs:
             --name BolaDictation `
             --collect-all faster_whisper `
             --collect-all ctranslate2 `
-            --collect-all nvidia `
             --collect-all pystray `
             --hidden-import pynput.keyboard._win32 `
             --hidden-import pynput.mouse._win32 `
             main.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $dlls = Get-ChildItem dist/BolaDictation -Recurse -Filter "cublas64_12.dll"
-          if (-not $dlls) { Write-Error "cublas DLL missing from bundle"; exit 1 }
           $ct2 = Get-ChildItem dist/BolaDictation -Recurse -Filter "ctranslate2.dll"
           if (-not $ct2) { Write-Error "ctranslate2 missing from bundle"; exit 1 }
-          Write-Host "Bundle verified: cublas + ctranslate2 present"
+          Write-Host "Bundle verified: ctranslate2 present"
       - name: Add settings + shortcut helper
         shell: pwsh
         run: |
