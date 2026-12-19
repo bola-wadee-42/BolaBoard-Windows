@@ -1649,6 +1649,12 @@ def main():
     smoke = "--smoke" in sys.argv
     log("BolaBoard v5.4.1 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
     if smoke:
+        def _watchdog():
+            time.sleep(25)
+            log("SMOKE watchdog exit; hotkey_registered={}".format(DIAG["hotkey_registered"]))
+            os._exit(0 if str(DIAG["hotkey_registered"]).startswith("OK") else 2)
+        threading.Thread(target=_watchdog, daemon=True).start()
+    if smoke:
         # CI smoke: no Tk window/tray (headless runner can hang there);
         # registering the real hotkeys is what we verify.
         UI = None
@@ -1666,8 +1672,10 @@ def main():
         bindings[clip_hotkey] = UI.show
     bindings[str(settings.get("edit_hotkey", "ctrl+alt+e"))] = app.edit_toggle
     bindings[str(settings.get("assistant_hotkey", "ctrl+alt+a"))] = app.assistant_toggle
+    log("bindings: {}".format(list(bindings)))
     if bindings:
         start_hotkeys(bindings)
+    log("hotkeys started: {}".format(DIAG["hotkey_registered"]))
     if UI is not None:
         start_tray(UI)
         if settings.get("start_hidden", True) and not smoke:
