@@ -357,6 +357,15 @@ class Typer:
         self.last_typed = "-"
         self.last_method = "-"
         self.last_foreground = "-"
+        # Focus fix (v3.0.2): SendInput types into the FOREGROUND window.
+        # BolaBoard's own GUI/diagnostics window kept becoming foreground,
+        # so dictation was typed into BolaBoard itself (invisible) instead
+        # of Edge/Notepad/Word. We capture the target window when recording
+        # starts and restore it to foreground before every insert.
+        self.target_hwnd = None
+        self.target_title = "-"
+        self.last_external_hwnd = None
+        self.last_focus_restore = "-"
         if sys.platform == "win32":
             try:
                 import ctypes
@@ -390,9 +399,97 @@ class Typer:
 
                 self.INPUT, self.KEYBDINPUT = INPUT, KEYBDINPUT
                 self.user32 = ctypes.windll.user32
+                self.kernel32 = ctypes.windll.kernel32
+                self.own_pid = os.getpid()
                 self.ok = True
+                # Track the last NON-BolaBoard foreground window, so even
+                # pressing the GUI button (which makes our window
+                # foreground) still types into the app Bola was using.
+                threading.Thread(target=self._watch_foreground, daemon=True).start()
             except Exception:
                 self.ok = False
+
+    # -- target-window focus handling --------------------------------------
+    def _window_pid(self, hwnd):
+        pid = self.ctypes.c_ulong(0)
+        self.user32.GetWindowThreadProcessId(hwnd, self.ctypes.byref(pid))
+        return pid.value
+
+    def _title_of(self, hwnd):
+        try:
+            buf = self.ctypes.create_unicode_buffer(256)
+            self.user32.GetWindowTextW(hwnd, buf, 256)
+            return buf.value or "(no title)"
+        except Exception:
+            return "?"
+
+    def _watch_foreground(self):
+        while True:
+            try:
+                hwnd = self.user32.GetForegroundWindow()
+                if hwnd and self._window_pid(hwnd) != self.own_pid:
+                    self.last_external_hwnd = hwnd
+            except Exception:
+                pass
+            time.sleep(0.3)
+
+    def capture_target(self):
+        """Remember which app to type into. Called at recording start."""
+        if not self.ok:
+            return None
+        try:
+            hwnd = self.user32.GetForegroundWindow()
+            if hwnd and self._window_pid(hwnd) != self.own_pid:
+                self.target_hwnd = hwnd
+                self.last_external_hwnd = hwnd
+            elif self.last_external_hwnd and self.user32.IsWindow(self.last_external_hwnd):
+                # Our own GUI is foreground (button click): type into the
+                # last real app Bola was in.
+                self.target_hwnd = self.last_external_hwnd
+            else:
+                self.target_hwnd = None
+            self.target_title = self._title_of(self.target_hwnd) if self.target_hwnd else "(none — click in the target app first)"
+            log("target window captured: {!r} hwnd={}".format(self.target_title, self.target_hwnd))
+            return self.target_hwnd
+        except Exception as exc:
+            log("capture_target failed: {}".format(exc))
+            return None
+
+    def ensure_target_foreground(self):
+        """Bring the captured target back to foreground before typing."""
+        if not self.ok or not self.target_hwnd:
+            return False
+        try:
+            if not self.user32.IsWindow(self.target_hwnd):
+                self.last_focus_restore = "target window closed"
+                log("focus restore: " + self.last_focus_restore)
+                return False
+            if self.user32.GetForegroundWindow() == self.target_hwnd:
+                self.last_focus_restore = "already foreground"
+                return True
+            # SetForegroundWindow is restricted; AttachThreadInput to the
+            # foreground thread lifts the restriction.
+            fg = self.user32.GetForegroundWindow()
+            fg_thread = self.user32.GetWindowThreadProcessId(fg, None)
+            my_thread = self.kernel32.GetCurrentThreadId()
+            attached = False
+            if fg_thread and fg_thread != my_thread:
+                attached = bool(self.user32.AttachThreadInput(my_thread, fg_thread, True))
+            try:
+                self.user32.BringWindowToTop(self.target_hwnd)
+                self.user32.SetForegroundWindow(self.target_hwnd)
+            finally:
+                if attached:
+                    self.user32.AttachThreadInput(my_thread, fg_thread, False)
+            time.sleep(0.08)
+            ok = self.user32.GetForegroundWindow() == self.target_hwnd
+            self.last_focus_restore = "restored OK" if ok else "FAILED (foreground is {!r})".format(self._foreground_title())
+            log("focus restore to {!r}: {}".format(self.target_title, self.last_focus_restore))
+            return ok
+        except Exception as exc:
+            self.last_focus_restore = "exception: {}".format(exc)
+            log("focus restore exception: {}".format(exc))
+            return False
 
     def _send(self, events):
         # events: list of (vk, scan, flags)
@@ -425,6 +522,7 @@ class Typer:
             return True
         self.last_typed = text[:80]
         if self.ok:
+            self.ensure_target_foreground()
             self.last_foreground = self._foreground_title()
         log("typing {!r} into foreground: {}".format(text[:60], self.last_foreground))
         if not self.ok:
@@ -453,6 +551,8 @@ class Typer:
     def backspace(self, n):
         if n <= 0:
             return
+        if self.ok:
+            self.ensure_target_foreground()
         if not self.ok:
             ctrl = pynput_keyboard.Controller()
             for _ in range(n):
@@ -735,6 +835,12 @@ class DictationApp:
             else:
                 return
         if starting:
+            # Capture the app Bola is dictating into BEFORE anything of
+            # ours can take focus; reset on-screen diff state per session
+            # (stale `typed` made later sessions diff against old text
+            # and silently type nothing).
+            self.typer.capture_target()
+            self.typed = ""
             beep(self.settings, "start")
             if not self.load_model():
                 with self.lock:
@@ -852,9 +958,29 @@ class Indicator:
                                     highlightthickness=0, bg="#222222")
             self.canvas.pack()
             self._dot = self.canvas.create_oval(5, 5, 21, 21, fill="#888888")
+            self._no_activate()
             self.root.mainloop()
         except Exception:
             self.root = None
+
+    def _no_activate(self):
+        """WS_EX_NOACTIVATE: the dot must never steal keyboard focus."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            self.root.update_idletasks()
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW = -20, 0x08000000, 0x00000080
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                  style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            # SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
+            log("indicator set WS_EX_NOACTIVATE")
+        except Exception as exc:
+            log("indicator no-activate failed: {}".format(exc))
 
     def set(self, color):
         if self.root is not None and self.canvas is not None:
@@ -918,6 +1044,8 @@ class ClipboardHistory:
         threading.Thread(target=self._picker, daemon=True).start()
 
     def _picker(self):
+        # Remember the app behind the picker so inserting returns there.
+        self.app.typer.capture_target()
         try:
             import tkinter as tk
             parent = getattr(self, "gui_root", None)
@@ -1176,6 +1304,8 @@ class BolaBoardGUI:
             "typing method: {}".format(self.app.typer.last_method),
             "SendInput result: {}".format(self.app.typer.last_send),
             "foreground window at typing: {}".format(self.app.typer.last_foreground),
+            "target window: {}".format(self.app.typer.target_title),
+            "focus restore: {}".format(self.app.typer.last_focus_restore),
             "last error: {}".format(DIAG["last_error"]),
             "log file: {}".format(LOG_PATH),
             "frozen exe: {}".format(bool(getattr(sys, "frozen", False))),
@@ -1211,6 +1341,10 @@ class BolaBoardGUI:
             self.set_status("اختبار الكتابة بعد 3 ثواني — دوس في أي مكان للكتابة", "#1565c0")
             def run():
                 time.sleep(3)
+                # Capture AFTER the countdown: wherever Bola clicked is the
+                # target. If he didn't click away, capture falls back to
+                # the last real app and typing restores it to foreground.
+                self.app.typer.capture_target()
                 ok = self.app.typer.type_text("اختبار كتابة من BolaBoard — تمام ✅")
                 msg = "اختبار الكتابة: {} | {} | {}".format(
                     "نجح ✅" if ok else "فشل ❌", self.app.typer.last_method,
