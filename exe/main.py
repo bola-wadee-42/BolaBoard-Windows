@@ -91,6 +91,10 @@ DEFAULT_SETTINGS = {
     "compute_type": "auto",
     "beep": True,
     "voice_commands": True,
+    "beam_size": 2,
+    "hold_to_talk": False,
+    "autostart": False,
+    "start_hidden": True,
     "clipboard_hotkey": "ctrl+alt+v",
     "initial_prompt": "كلام باللهجة المصرية العامية، وممكن يكون فيه كلمات إنجليزي في النص زي ما بنتكلم في مصر.",
 }
@@ -128,6 +132,13 @@ def load_settings():
         except Exception as exc:
             print("Warning: could not read settings.json ({}). Using defaults.".format(exc))
     return settings
+
+
+def save_settings(settings):
+    try:
+        SETTINGS_PATH.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def load_vocab():
@@ -813,6 +824,13 @@ class SimpleDictation:
                 print("(First run only: downloads ~1.6 GB from Hugging Face. After that: offline.)", flush=True)
                 self.model = WhisperModel(m_name, device=m_dev, compute_type=m_comp)
                 log("Model ready ({} on {})".format(m_name, m_dev))
+                try:  # warm-up: first real dictation skips CUDA kernel init
+                    list(self.model.transcribe(
+                        np.zeros(SAMPLE_RATE // 2, dtype=np.float32),
+                        language="ar", beam_size=1, without_timestamps=True)[0])
+                    log("model warm-up done")
+                except Exception:
+                    pass
                 return True
             except Exception as exc:
                 print("Could not load '{}' on {}: {}".format(m_name, m_dev, exc), flush=True)
@@ -875,9 +893,16 @@ class SimpleDictation:
             vocab = load_vocab()
             if vocab:
                 prompt = (prompt + " كلمات مهمة: " + "، ".join(vocab)).strip()
+            # Speed (v5.1): beam 5 -> 2 and without_timestamps roughly
+            # halves decode time for short utterances with negligible
+            # accuracy change; VAD trims silence before the encoder.
             segments, _ = self.model.transcribe(
-                audio, language=language, beam_size=5, vad_filter=True,
+                audio, language=language,
+                beam_size=int(self.settings.get("beam_size", 2)),
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 300},
                 temperature=0, condition_on_previous_text=False,
+                without_timestamps=True,
                 initial_prompt=prompt or None, no_speech_threshold=0.6)
             raw = "".join(s.text for s in segments).strip()
             if not raw:
@@ -914,6 +939,80 @@ class SimpleDictation:
             print("Ready. Waiting for Ctrl+Alt+D…", flush=True)
 
 
+
+# ---------------------------------------------------------------------------
+# Autostart (HKCU Run) + system tray (hide like IDM: no taskbar, no Alt-Tab)
+# ---------------------------------------------------------------------------
+def set_autostart(enabled):
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Run",
+                             0, winreg.KEY_SET_VALUE)
+        if enabled:
+            target = sys.executable if getattr(sys, "frozen", False) else \
+                '"{}" "{}"'.format(sys.executable, Path(__file__).resolve())
+            winreg.SetValueEx(key, "BolaBoard", 0, winreg.REG_SZ, '"{}"'.format(target) if getattr(sys, "frozen", False) else target)
+        else:
+            try: winreg.DeleteValue(key, "BolaBoard")
+            except FileNotFoundError: pass
+        winreg.CloseKey(key)
+        return True
+    except Exception as exc:
+        log("autostart failed: {}".format(exc)); return False
+
+
+def icon_path():
+    for cand in (APP_DIR / "icon.png",
+                 Path(getattr(sys, "_MEIPASS", "")) / "icon.png"):
+        if cand.exists():
+            return cand
+    return None
+
+
+TRAY = None
+def start_tray(ui):
+    """Tray icon; window withdrawn = absent from taskbar and Alt-Tab."""
+    global TRAY
+    try:
+        import pystray
+        from PIL import Image
+        ip = icon_path()
+        img = Image.open(ip) if ip else Image.new("RGB", (64, 64), (30, 100, 200))
+        menu = pystray.Menu(
+            pystray.MenuItem("فتح BolaBoard", lambda: ui.show_main(), default=True),
+            pystray.MenuItem("الحافظة والتاريخ", lambda: ui.show()),
+            pystray.MenuItem("خروج", lambda: ui.quit_app()))
+        TRAY = pystray.Icon("BolaBoard", img, "BolaBoard — Ctrl+Alt+D للإملاء", menu)
+        threading.Thread(target=TRAY.run, daemon=True).start()
+        log("tray icon started")
+        return True
+    except Exception as exc:
+        log("tray unavailable: {}".format(exc)); return False
+
+
+def ensure_desktop_shortcut():
+    """First run: create Desktop shortcut automatically (Windows only)."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    try:
+        desktop = Path(os.environ.get("USERPROFILE", "")) / "Desktop"
+        if (desktop / "BolaBoard.lnk").exists():
+            return
+        import subprocess
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
+              "[Environment]::GetFolderPath('Desktop')+'\\BolaBoard.lnk');"
+              "$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()").format(
+                  sys.executable, str(APP_DIR))
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       creationflags=0x08000000, timeout=20)
+        log("desktop shortcut created")
+    except Exception as exc:
+        log("shortcut failed: {}".format(exc))
+
+
 # ---------------------------------------------------------------------------
 # Clipboard / history page (Ctrl+Alt+V). This is where the clipboard lives:
 # 📌 pinned (saved in pinned.json), 📋 copied texts, 🎤 past dictations.
@@ -929,10 +1028,31 @@ class ClipboardPage:
         self.settings = settings
         self.pinned = load_pinned()
         self.root = tk.Tk()
-        self.root.title("BolaBoard — الحافظة والتاريخ")
+        self.root.title("BolaBoard — الإملاء المصري")
         self.root.geometry("520x640")
-        self.status = tk.Label(self.root, text="بيحمّل الموديل…", font=("Segoe UI", 12, "bold"))
+        try:
+            ip = icon_path()
+            if ip:
+                self._icon_img = tk.PhotoImage(file=str(ip))
+                self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
+        self.status = tk.Label(self.root, text="بيحمّل الموديل…", font=("Segoe UI", 13, "bold"))
         self.status.pack(pady=8)
+        tk.Label(self.root, text="الموديل: مصري (Whisper large-v3) على كارت الشاشة",
+                 font=("Segoe UI", 10)).pack()
+        opts = tk.Frame(self.root); opts.pack(pady=4)
+        self.var_beep = tk.BooleanVar(value=bool(settings.get("beep", True)))
+        self.var_auto = tk.BooleanVar(value=bool(settings.get("autostart", False)))
+        self.var_hold = tk.BooleanVar(value=bool(settings.get("hold_to_talk", False)))
+        tk.Checkbutton(opts, text="صوت البداية والنهاية", variable=self.var_beep,
+                       command=self._save_opts).pack(side="left", padx=4)
+        tk.Checkbutton(opts, text="يشتغل مع الويندوز", variable=self.var_auto,
+                       command=self._save_opts).pack(side="left", padx=4)
+        tk.Checkbutton(opts, text="اضغط مطولًا للتكلم", variable=self.var_hold,
+                       command=self._save_opts).pack(side="left", padx=4)
+        tk.Label(self.root, text="قفل النافذة أو تصغيرها بيخفيها جنب الساعة (مش في شريط المهام ولا Alt+Tab)، والبرنامج شغال",
+                 font=("Segoe UI", 9)).pack()
         tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
                  font=("Segoe UI", 10), justify="center").pack(pady=2)
         frame = tk.Frame(self.root); frame.pack(fill="both", expand=True, padx=10, pady=8)
@@ -947,6 +1067,7 @@ class ClipboardPage:
         tk.Button(btns, text="نسخ", font=("Segoe UI", 11), command=self._copy).pack(side="left", padx=4)
         self.items = []
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        self.root.bind("<Unmap>", self._on_unmap)
         self.refresh()
 
     def set_status(self, text):
@@ -1014,8 +1135,65 @@ class ClipboardPage:
     def hide(self):
         self.root.withdraw()
 
+    def _on_unmap(self, event=None):
+        # Minimize -> hide to tray entirely (IDM behaviour).
+        try:
+            if self.root.state() == "iconic":
+                self.root.withdraw()
+        except Exception:
+            pass
+
+    def show_main(self):
+        self.refresh()
+        self.root.after(0, self._show_now)
+
+    def quit_app(self):
+        try:
+            if TRAY is not None: TRAY.stop()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def _save_opts(self):
+        self.settings["beep"] = bool(self.var_beep.get())
+        self.settings["autostart"] = bool(self.var_auto.get())
+        self.settings["hold_to_talk"] = bool(self.var_hold.get())
+        save_settings(self.settings)
+        set_autostart(self.settings["autostart"])
+        log("options saved: beep={} autostart={} hold={} (hold applies next start)".format(
+            self.settings["beep"], self.settings["autostart"], self.settings["hold_to_talk"]))
+
     def run(self):
         self.root.mainloop()
+
+
+def start_hold_to_talk(app):
+    """Hold Ctrl+Alt+D to record, release to insert (option, default off)."""
+    pressed = set()
+    def on_press(key):
+        try:
+            name = key.char.lower() if getattr(key, "char", None) else str(key)
+        except Exception:
+            name = str(key)
+        pressed.add(name)
+        if "d" in pressed and any("ctrl" in k for k in pressed) and \
+           any("alt" in k for k in pressed) and app.state == "idle":
+            threading.Thread(target=app.toggle, daemon=True).start()
+    def on_release(key):
+        try:
+            name = key.char.lower() if getattr(key, "char", None) else str(key)
+        except Exception:
+            name = str(key)
+        was = "d" in pressed
+        pressed.discard(name)
+        if was and name == "d" and app.state == "recording":
+            threading.Thread(target=app.toggle, daemon=True).start()
+    listener = pynput_keyboard.Listener(on_press=on_press, on_release=on_release)
+    listener.start()
+    DIAG["hotkey_registered"] = "OK (hold-to-talk)"
+    DIAG["hotkey_method"] = "pynput hold"
+    log("hold-to-talk enabled")
+    return listener
 
 
 def main():
@@ -1026,15 +1204,25 @@ def main():
     hotkey_str = str(settings.get("hotkey", "ctrl+alt+d"))
     clip_hotkey = str(settings.get("clipboard_hotkey", "ctrl+alt+v"))
     smoke = "--smoke" in sys.argv
-    log("BolaBoard v5 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
+    log("BolaBoard v5.1 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
     try:
         UI = ClipboardPage(app, settings)
     except Exception as exc:
         log("clipboard page unavailable: {}".format(exc)); UI = None
-    bindings = {hotkey_str: app.toggle}
+    bindings = {}
+    if settings.get("hold_to_talk"):
+        start_hold_to_talk(app)  # press-and-hold instead of toggle
+    else:
+        bindings[hotkey_str] = app.toggle
     if UI is not None:
         bindings[clip_hotkey] = UI.show
-    start_hotkeys(bindings)
+    if bindings:
+        start_hotkeys(bindings)
+    if UI is not None:
+        start_tray(UI)
+        if settings.get("start_hidden", True) and not smoke:
+            UI.hide()  # lives in tray; hotkey + tray click bring it back
+    ensure_desktop_shortcut()
     threading.Thread(target=clipboard_watcher, daemon=True).start()
     def load():
         ok = True if os.environ.get("BOLABOARD_SMOKE_SKIP_MODEL") else app.load_model()
