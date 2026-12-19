@@ -1648,10 +1648,15 @@ def main():
     clip_hotkey = str(settings.get("clipboard_hotkey", "ctrl+alt+v"))
     smoke = "--smoke" in sys.argv
     log("BolaBoard v5.4.1 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
-    try:
-        UI = ClipboardPage(app, settings)
-    except Exception as exc:
-        log("clipboard page unavailable: {}".format(exc)); UI = None
+    if smoke:
+        # CI smoke: no Tk window/tray (headless runner can hang there);
+        # registering the real hotkeys is what we verify.
+        UI = None
+    else:
+        try:
+            UI = ClipboardPage(app, settings)
+        except Exception as exc:
+            log("clipboard page unavailable: {}".format(exc)); UI = None
     bindings = {}
     if settings.get("hold_to_talk"):
         start_hold_to_talk(app)  # press-and-hold instead of toggle
@@ -1667,8 +1672,9 @@ def main():
         start_tray(UI)
         if settings.get("start_hidden", True) and not smoke:
             UI.hide()  # lives in tray; hotkey + tray click bring it back
-    ensure_desktop_shortcut()
-    threading.Thread(target=clipboard_watcher, daemon=True).start()
+    if not smoke:
+        ensure_desktop_shortcut()
+        threading.Thread(target=clipboard_watcher, daemon=True).start()
     def load():
         ok = True if os.environ.get("BOLABOARD_SMOKE_SKIP_MODEL") else app.load_model()
         if UI is not None:
