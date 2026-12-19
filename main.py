@@ -353,6 +353,10 @@ def render_ops(ops, history):
 class Typer:
     def __init__(self):
         self.ok = False
+        self.last_send = "-"
+        self.last_typed = "-"
+        self.last_method = "-"
+        self.last_foreground = "-"
         if sys.platform == "win32":
             try:
                 import ctypes
@@ -364,9 +368,23 @@ class Typer:
                                 ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
                                 ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
 
+                class MOUSEINPUT(ctypes.Structure):
+                    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                                ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                                ("time", wintypes.DWORD),
+                                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+                class HARDWAREINPUT(ctypes.Structure):
+                    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                                ("wParamH", wintypes.WORD)]
+
                 class INPUT(ctypes.Structure):
+                    # Union MUST include MOUSEINPUT (largest member): without it
+                    # sizeof(INPUT)=32 instead of 40 on 64-bit and SendInput
+                    # silently inserts 0 events (the v3.0.0 no-typing bug).
                     class _U(ctypes.Union):
-                        _fields_ = [("ki", KEYBDINPUT)]
+                        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT),
+                                    ("hi", HARDWAREINPUT)]
                     _anonymous_ = ("u",)
                     _fields_ = [("type", wintypes.DWORD), ("u", _U)]
 
@@ -382,12 +400,33 @@ class Typer:
         for idx, (vk, scan, flags) in enumerate(events):
             arr[idx].type = 1  # INPUT_KEYBOARD
             arr[idx].ki = self.KEYBDINPUT(vk, scan, flags, 0, None)
+        self.user32.SendInput.restype = self.ctypes.c_uint
         sent = self.user32.SendInput(len(events), arr, self.ctypes.sizeof(self.INPUT))
-        return sent == len(events)
+        if sent != len(events):
+            err = self.ctypes.windll.kernel32.GetLastError()
+            self.last_send = "SendInput inserted {}/{} events, error {}".format(sent, len(events), err)
+            log("TYPING FAIL: " + self.last_send)
+            DIAG["last_error"] = self.last_send
+            return False
+        self.last_send = "SendInput OK ({}/{} events)".format(sent, len(events))
+        return True
+
+    def _foreground_title(self):
+        try:
+            hwnd = self.user32.GetForegroundWindow()
+            buf = self.ctypes.create_unicode_buffer(256)
+            self.user32.GetWindowTextW(hwnd, buf, 256)
+            return buf.value or "(no title)"
+        except Exception:
+            return "?"
 
     def type_text(self, text):
         if not text:
             return True
+        self.last_typed = text[:80]
+        if self.ok:
+            self.last_foreground = self._foreground_title()
+        log("typing {!r} into foreground: {}".format(text[:60], self.last_foreground))
         if not self.ok:
             return self._paste(text)
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0002, 0x0004
@@ -405,8 +444,10 @@ class Typer:
         # Send in chunks so a long sentence can't overflow the input queue.
         for s in range(0, len(events), 200):
             if not self._send(events[s:s + 200]):
+                log("SendInput failed, falling back to clipboard Ctrl+V")
                 return self._paste(text)
             time.sleep(0.01)
+        self.last_method = "SendInput unicode"
         return True
 
     def backspace(self, n):
@@ -425,18 +466,27 @@ class Typer:
             self._send(events[s:s + 200])
             time.sleep(0.01)
 
-    @staticmethod
-    def _paste(text):
+    def _paste(self, text):
         if pyperclip is None:
             return False
         try:
             pyperclip.copy(text)
-            time.sleep(0.05)
-            ctrl = pynput_keyboard.Controller()
-            with ctrl.pressed(pynput_keyboard.Key.ctrl):
-                ctrl.press("v"); ctrl.release("v")
-            return True
-        except Exception:
+            time.sleep(0.08)
+            if self.ok:
+                # Ctrl+V by virtual-key code: works with Arabic keyboard layout
+                # (pynput press("v") types the layout character instead).
+                ok = self._send([(0x11, 0, 0), (0x56, 0, 0),
+                                 (0x56, 0, 0x0002), (0x11, 0, 0x0002)])
+            else:
+                ctrl = pynput_keyboard.Controller()
+                with ctrl.pressed(pynput_keyboard.Key.ctrl):
+                    ctrl.press("v"); ctrl.release("v")
+                ok = True
+            self.last_method = "clipboard Ctrl+V" if ok else "paste FAILED"
+            log("paste fallback result: {}".format(self.last_method))
+            return ok
+        except Exception as exc:
+            log("paste fallback exception: {}".format(exc))
             return False
 
 
@@ -457,13 +507,24 @@ def wait_modifiers_released(timeout=2.0):
 
 
 def beep(settings, kind):
-    if not settings.get("beep", True) or winsound is None:
+    if not settings.get("beep", True):
         return
-    try:
-        winsound.Beep({"start": 880, "stop": 660, "done": 990}[kind],
-                      120 if kind != "done" else 90)
-    except Exception:
-        pass
+    tones = {"start": [(880, 140), (1320, 180)],   # rising = recording started
+             "stop": [(1320, 120), (660, 200)],    # falling = stopped
+             "done": [(990, 120)],
+             "error": [(440, 250), (440, 250)]}
+    def _play():
+        try:
+            if winsound is not None:
+                for freq, dur in tones.get(kind, [(880, 150)]):
+                    winsound.Beep(freq, dur)
+            else:
+                import ctypes
+                ctypes.windll.user32.MessageBeep(0x40)
+            log("beep played: {}".format(kind))
+        except Exception as exc:
+            log("beep failed ({}): {}".format(kind, exc))
+    threading.Thread(target=_play, daemon=True).start()
 
 
 def log_history(text):
@@ -674,6 +735,7 @@ class DictationApp:
             else:
                 return
         if starting:
+            beep(self.settings, "start")
             if not self.load_model():
                 with self.lock:
                     self.state = "idle"
@@ -682,7 +744,6 @@ class DictationApp:
             if self.start_recording():
                 
                 log("recording started"); self.on_status("● بيسجل… اتكلم، ودوس الاختصار تاني لما تخلص", "#e53935")
-                beep(self.settings, "start")
                 if self.settings.get("streaming", True):
                     self.stop_stream.clear()
                     threading.Thread(target=self._stream_worker, daemon=True).start()
@@ -719,6 +780,7 @@ class DictationApp:
             log("done: {}".format(final_text or "(command executed)"))
         except Exception as exc:
             print("Something went wrong: {}".format(exc))
+            beep(self.settings, "error")
         finally:
             with self.lock:
                 self.state = "idle"
@@ -1110,6 +1172,10 @@ class BolaBoardGUI:
             "model: {} on {}".format(DIAG["model"], DIAG["device"]),
             "microphone: {}".format(mic),
             "app state: {}".format(self.app.state),
+            "last typed text: {}".format(self.app.typer.last_typed),
+            "typing method: {}".format(self.app.typer.last_method),
+            "SendInput result: {}".format(self.app.typer.last_send),
+            "foreground window at typing: {}".format(self.app.typer.last_foreground),
             "last error: {}".format(DIAG["last_error"]),
             "log file: {}".format(LOG_PATH),
             "frozen exe: {}".format(bool(getattr(sys, "frozen", False))),
@@ -1146,7 +1212,10 @@ class BolaBoardGUI:
             def run():
                 time.sleep(3)
                 ok = self.app.typer.type_text("اختبار كتابة من BolaBoard — تمام ✅")
-                log("typing test sent, ok={}".format(ok))
+                msg = "اختبار الكتابة: {} | {} | {}".format(
+                    "نجح ✅" if ok else "فشل ❌", self.app.typer.last_method,
+                    self.app.typer.last_send)
+                log(msg); self.set_status(msg, "#2e7d32" if ok else "#c62828")
             threading.Thread(target=run, daemon=True).start()
         tk.Button(row, text="نسخ التشخيص", command=copy_diag).pack(side="left", padx=4)
         tk.Button(row, text="🎤 اختبار المايك (ثانيتين)", command=lambda: threading.Thread(target=mic_test, daemon=True).start()).pack(side="left", padx=4)
