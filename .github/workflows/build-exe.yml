@@ -12,23 +12,35 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.12"
       - name: Install dependencies
+        shell: pwsh
         run: |
           py -m pip install --upgrade pip
           py -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           py -m pip install pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          py -c "import faster_whisper, ctranslate2, sounddevice, pynput, pystray; print('imports ok')"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Build EXE (onedir)
-        run: >
-          py -m PyInstaller --noconfirm --onedir --console
-          --name BolaDictation
-          --collect-all faster_whisper
-          --collect-all ctranslate2
-          --collect-all nvidia
-          --collect-all pystray
-          --hidden-import pynput.keyboard._win32
-          --hidden-import pynput.mouse._win32
-          main.py
+        shell: pwsh
+        run: |
+          py -m PyInstaller --noconfirm --onedir --console `
+            --name BolaDictation `
+            --collect-all faster_whisper `
+            --collect-all ctranslate2 `
+            --collect-all nvidia `
+            --collect-all pystray `
+            --hidden-import pynput.keyboard._win32 `
+            --hidden-import pynput.mouse._win32 `
+            main.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $dlls = Get-ChildItem dist/BolaDictation -Recurse -Filter "cublas64_12.dll"
+          if (-not $dlls) { Write-Error "cublas DLL missing from bundle"; exit 1 }
+          $ct2 = Get-ChildItem dist/BolaDictation -Recurse -Filter "ctranslate2*.pyd"
+          if (-not $ct2) { Write-Error "ctranslate2 missing from bundle"; exit 1 }
+          Write-Host "Bundle verified: cublas + ctranslate2 present"
       - name: Add settings + shortcut helper
         shell: pwsh
         run: |
@@ -41,6 +53,7 @@ jobs:
           pause
           '@ | Set-Content dist/BolaDictation/Create-Desktop-Shortcut.bat
           Compress-Archive -Path dist/BolaDictation -DestinationPath BolaDictation-Windows.zip
+          Get-Item BolaDictation-Windows.zip | Select-Object Name, Length
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
