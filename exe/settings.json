@@ -13,7 +13,7 @@
  "autostart": false,
  "start_hidden": true,
  "cleanup_fillers": true,
- "live_typing": true,
+ "live_typing": false,
  "edit_hotkey": "ctrl+alt+e",
  "ollama_url": "http://localhost:11434",
  "ollama_model": "",
@@ -21,5 +21,5 @@
  "assistant_hotkey": "ctrl+alt+a",
  "assistant_tts": false,
  "llm_cleanup": false,
- "settings_version": 54
+ "settings_version": 541
 }
