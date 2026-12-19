@@ -1,8 +1,8 @@
-name: Build BolaBoard EXE v5
+name: Build BolaBoard EXE v5.1
 on:
   workflow_dispatch:
   push:
-    tags: ["v5*"]
+    tags: ["v5.1*"]
 permissions:
   contents: write
 jobs:
@@ -23,15 +23,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m pip install pyinstaller
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          python -c "import faster_whisper, ctranslate2, sounddevice, pynput, tkinter; print('imports ok')"
+          python -c "import faster_whisper, ctranslate2, sounddevice, pynput, tkinter, pystray, PIL; print('imports ok')"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: Build EXE (onedir, windowed)
+      - name: Build EXE (onedir, windowed, Bola photo icon)
         shell: pwsh
         run: |
           python -m PyInstaller --noconfirm --onedir --windowed `
             --name BolaBoard `
+            --icon exe/icon.ico `
+            --add-data "exe/icon.png;." `
             --collect-all faster_whisper `
             --collect-all ctranslate2 `
+            --collect-all pystray `
             --hidden-import pynput.keyboard._win32 `
             --hidden-import pynput.mouse._win32 `
             exe/main.py
@@ -43,6 +46,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item exe/settings.json dist/BolaBoard/settings.json
+          Copy-Item exe/icon.png dist/BolaBoard/icon.png
           $env:BOLABOARD_SMOKE_SKIP_MODEL = "1"
           $p = Start-Process -FilePath dist/BolaBoard/BolaBoard.exe -ArgumentList "--smoke" -PassThru -Wait
           Write-Host "smoke exit code: $($p.ExitCode)"
@@ -55,6 +59,7 @@ jobs:
           Copy-Item exe/vocab.txt dist/BolaBoard/vocab.txt
           Copy-Item exe/snippets.json dist/BolaBoard/snippets.json
           Copy-Item exe/README.md dist/BolaBoard/README.md
+          Copy-Item exe/icon.png dist/BolaBoard/icon.png -Force
           Remove-Item dist/BolaBoard/bolaboard.log -ErrorAction SilentlyContinue
           @'
           @echo off
@@ -67,6 +72,6 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.0.0
-          name: BolaBoard for Windows v5.0.0
+          tag_name: v5.1.0
+          name: BolaBoard for Windows v5.1.0
           files: BolaBoard-Windows.zip
