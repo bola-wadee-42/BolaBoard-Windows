@@ -96,6 +96,11 @@ DEFAULT_SETTINGS = {
     "autostart": False,
     "start_hidden": True,
     "clipboard_hotkey": "ctrl+alt+v",
+    "cleanup_fillers": True,
+    "live_typing": False,
+    "edit_hotkey": "ctrl+alt+e",
+    "ollama_url": "http://localhost:11434",
+    "ollama_model": "",
     "initial_prompt": "كلام باللهجة المصرية العامية، وممكن يكون فيه كلمات إنجليزي في النص زي ما بنتكلم في مصر.",
 }
 FALLBACKS = [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
@@ -114,6 +119,12 @@ except ImportError as exc:
     print("Missing a required package: {}".format(exc.name))
     print("Install everything with:  py -m pip install -r requirements.txt")
     sys.exit(1)
+
+try:
+    from cleanup import clean_fillers
+except Exception:
+    def clean_fillers(t):
+        return t
 
 try:
     import pyperclip
@@ -552,6 +563,13 @@ class Typer:
             self._send(events[s:s + 200])
             time.sleep(0.01)
 
+    def send_ctrl_key(self, vk):
+        """Ctrl+<vk> by virtual-key code (Arabic-layout proof)."""
+        if self.ok:
+            return self._send([(0x11, 0, 0), (vk, 0, 0),
+                               (vk, 0, 0x0002), (0x11, 0, 0x0002)])
+        return False
+
     def _paste(self, text):
         if pyperclip is None:
             return False
@@ -794,6 +812,11 @@ class SimpleDictation:
         self.stream = None
         self.typer = Typer()
         self.history = []
+        self.mode = "dictation"      # or "edit" (selected-text command)
+        self.selected_text = ""
+        self.live_typed = ""         # text already typed live this session
+        self._live_stop = threading.Event()
+        self._live_thread = None
 
     @staticmethod
     def _cuda_available():
@@ -840,6 +863,190 @@ class SimpleDictation:
     def _cb(self, indata, frames, time_info, status):
         self.frames.append(indata.copy())
 
+    def _transcribe_audio(self, audio, beam=None):
+        language = self.settings.get("language", "ar")
+        if isinstance(language, str) and language.lower() == "auto":
+            language = None
+        prompt = self.settings.get("initial_prompt") or ""
+        vocab = load_vocab()
+        if vocab:
+            prompt = (prompt + " كلمات مهمة: " + "، ".join(vocab)).strip()
+        segments, _ = self.model.transcribe(
+            audio, language=language,
+            beam_size=int(beam or self.settings.get("beam_size", 2)),
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 300},
+            temperature=0, condition_on_previous_text=False,
+            without_timestamps=True,
+            initial_prompt=prompt or None, no_speech_threshold=0.6)
+        return "".join(s.text for s in segments).strip()
+
+    def _maybe_clean(self, text):
+        if self.settings.get("cleanup_fillers", True):
+            return clean_fillers(text)
+        return text
+
+    # -- live typing (optional, default OFF) -------------------------------
+    def _live_loop(self):
+        """While recording, re-transcribe and type the stable prefix.
+
+        Only words except the last 4 are typed; final pass on stop diffs
+        against what was typed and corrects the tail.
+        """
+        while not self._live_stop.wait(1.4):
+            try:
+                if self.state != "recording" or not self.frames:
+                    continue
+                audio = np.concatenate(list(self.frames), axis=0).flatten().astype(np.float32)
+                if len(audio) < SAMPLE_RATE:
+                    continue
+                raw = self._maybe_clean(self._transcribe_audio(audio, beam=1))
+                words = raw.split()
+                if len(words) <= 4:
+                    continue
+                stable = " " + " ".join(words[:-4])
+                self._reconcile_typed(stable)
+            except Exception as exc:
+                log("live typing hiccup (continuing): {}".format(exc))
+
+    def _reconcile_typed(self, desired):
+        """Make the target show `desired` instead of self.live_typed."""
+        cur = self.live_typed
+        if desired == cur:
+            return
+        i = 0
+        while i < min(len(cur), len(desired)) and cur[i] == desired[i]:
+            i += 1
+        if len(cur) > i:
+            self.typer.backspace(len(cur) - i)
+        if len(desired) > i:
+            wait_modifiers_released(timeout=0.5)
+            self.typer.type_text(desired[i:])
+        self.live_typed = desired
+
+    # -- selected-text editing via local Ollama/Qwen -----------------------
+    def edit_toggle(self):
+        with self.lock:
+            state = self.state
+        if state == "recording" and self.mode == "edit":
+            self.toggle()  # stop -> _finish handles edit mode
+            return
+        if state != "idle":
+            return
+        # Capture selection BEFORE recording: focus target, Ctrl+C, read.
+        self.typer.capture_target()
+        self.typer.ensure_target_foreground()
+        wait_modifiers_released()
+        old_clip = None
+        try:
+            old_clip = pyperclip.paste() if pyperclip else None
+        except Exception:
+            pass
+        self.typer.send_ctrl_key(0x43)  # Ctrl+C
+        time.sleep(0.25)
+        selected = ""
+        try:
+            selected = (pyperclip.paste() if pyperclip else "") or ""
+        except Exception:
+            pass
+        if not selected.strip() or selected == old_clip:
+            beep(self.settings, "error")
+            log("edit: no text selected")
+            if UI is not None:
+                UI.set_status("حدد نص الأول وبعدين دوس Ctrl+Alt+E وقول الأمر")
+                UI.show_main()
+            return
+        self.selected_text = selected
+        self.mode = "edit"
+        log("edit: captured {} chars, listening for command".format(len(selected)))
+        self.toggle()
+
+    def _ollama_transform(self, command, text):
+        """Returns transformed text, or None with a clear Arabic reason."""
+        import urllib.request
+        base = str(self.settings.get("ollama_url", "http://localhost:11434")).rstrip("/")
+        try:
+            with urllib.request.urlopen(base + "/api/tags", timeout=3) as r:
+                tags = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return None, ("تحرير النص محتاج Ollama شغال على اللاب (مجاني ومحلي). "
+                          "نزّله من ollama.com وبعدين شغّل: ollama pull qwen2.5:7b "
+                          "وسيبه شغال، وجرّب تاني.")
+        models = [m.get("name", "") for m in tags.get("models", [])]
+        model = str(self.settings.get("ollama_model") or "")
+        if not model:
+            model = next((m for m in models if "qwen" in m.lower()),
+                         models[0] if models else "")
+        if not model:
+            return None, ("Ollama شغال بس مفيش موديل. شغّل: ollama pull qwen2.5:7b "
+                          "وبعدين جرّب تاني.")
+        cmd = command.strip()
+        if any(k in cmd for k in ("ترجم", "translate")):
+            task = "ترجم النص التالي للإنجليزية" if "انجليزي" in cmd or "إنجليزي" in cmd \
+                else "ترجم النص التالي للعربية"
+        elif any(k in cmd for k in ("لخص", "اختصر", "ملخص")):
+            task = "لخّص النص التالي باختصار مع الحفاظ على المعنى"
+        elif any(k in cmd for k in ("صحح", "تصحيح", "املاء", "إملاء")):
+            task = "صحّح الأخطاء الإملائية والنحوية في النص التالي من غير ما تغيّر المعنى أو اللهجة"
+        elif any(k in cmd for k in ("رسمي", "مهذب")):
+            task = "أعد صياغة النص التالي بصيغة رسمية مهذبة"
+        else:
+            task = "نفّذ الأمر التالي على النص: " + cmd
+        prompt = (task + ". رد بالنص الناتج بس، من غير أي شرح أو مقدمة.\n\nالنص:\n" + text)
+        body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
+        req = urllib.request.Request(base + "/api/generate", data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                out = json.loads(r.read().decode("utf-8")).get("response", "").strip()
+        except Exception as exc:
+            return None, "Ollama ما ردش ({}) — اتأكد إنه شغال وجرّب تاني.".format(exc)
+        return (out or None), ("" if out else "الموديل رجّع نص فاضي، جرّب تاني.")
+
+    # -- audio file transcription ------------------------------------------
+    def transcribe_file(self, path):
+        def work():
+            try:
+                if UI is not None:
+                    UI.set_status("بيفرّغ الملف الصوتي…")
+                if not self.load_model():
+                    raise RuntimeError("model not loaded")
+                language = self.settings.get("language", "ar")
+                if isinstance(language, str) and language.lower() == "auto":
+                    language = None
+                segments, _ = self.model.transcribe(
+                    str(path), language=language,
+                    beam_size=int(self.settings.get("beam_size", 2)),
+                    vad_filter=True, temperature=0,
+                    condition_on_previous_text=False,
+                    initial_prompt=self.settings.get("initial_prompt") or None)
+                parts = [self._maybe_clean(s.text.strip()) for s in segments]
+                text = "\n".join(p for p in parts if p).strip()
+                if not text:
+                    raise RuntimeError("nothing recognized in file")
+                out_path = Path(path).with_suffix(".txt")
+                try:
+                    out_path.write_text(text, encoding="utf-8")
+                except Exception:
+                    out_path = APP_DIR / (Path(path).stem + ".txt")
+                    out_path.write_text(text, encoding="utf-8")
+                if pyperclip is not None:
+                    try: pyperclip.copy(text)
+                    except Exception: pass
+                log_history(text[:500])
+                log("file transcribed -> {}".format(out_path))
+                beep(self.settings, "done")
+                if UI is not None:
+                    UI.set_status("خلص التفريغ ✅ النص في {} واتنسخ في الحافظة".format(out_path.name))
+                    UI.refresh_soon(); UI.show_main()
+            except Exception as exc:
+                log("file transcription failed: {}".format(exc))
+                beep(self.settings, "error")
+                if UI is not None:
+                    UI.set_status("تفريغ الملف ما نفعش: {}".format(exc))
+                    UI.show_main()
+        threading.Thread(target=work, daemon=True).start()
+
     def toggle(self):
         with self.lock:
             if self.state == "idle":
@@ -865,7 +1072,14 @@ class SimpleDictation:
                 beep(self.settings, "error")
                 with self.lock: self.state = "idle"
                 return
-            print("● recording… speak, then press Ctrl+Alt+D again", flush=True)
+            self.live_typed = ""
+            if self.mode == "dictation" and self.settings.get("live_typing"):
+                self._live_stop.clear()
+                self._live_thread = threading.Thread(target=self._live_loop, daemon=True)
+                self._live_thread.start()
+                print("● recording (live typing ON)…", flush=True)
+            else:
+                print("● recording… speak, then press Ctrl+Alt+D again", flush=True)
         else:
             beep(self.settings, "stop")
             audio = None
@@ -878,6 +1092,10 @@ class SimpleDictation:
             if self.frames:
                 audio = np.concatenate(list(self.frames), axis=0).flatten().astype(np.float32)
             self.frames = []
+            self._live_stop.set()
+            if self._live_thread is not None:
+                self._live_thread.join(timeout=20)
+                self._live_thread = None
             threading.Thread(target=self._finish, args=(audio,), daemon=True).start()
 
     def _finish(self, audio):
@@ -886,28 +1104,39 @@ class SimpleDictation:
                 print("Nothing recorded — too short.", flush=True)
                 return
             print("… transcribing …", flush=True)
-            language = self.settings.get("language", "ar")
-            if isinstance(language, str) and language.lower() == "auto":
-                language = None
-            prompt = self.settings.get("initial_prompt") or ""
-            vocab = load_vocab()
-            if vocab:
-                prompt = (prompt + " كلمات مهمة: " + "، ".join(vocab)).strip()
-            # Speed (v5.1): beam 5 -> 2 and without_timestamps roughly
-            # halves decode time for short utterances with negligible
-            # accuracy change; VAD trims silence before the encoder.
-            segments, _ = self.model.transcribe(
-                audio, language=language,
-                beam_size=int(self.settings.get("beam_size", 2)),
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 300},
-                temperature=0, condition_on_previous_text=False,
-                without_timestamps=True,
-                initial_prompt=prompt or None, no_speech_threshold=0.6)
-            raw = "".join(s.text for s in segments).strip()
+            raw = self._transcribe_audio(audio)
             if not raw:
                 print("Nothing was recognized. Try again, closer to the mic.", flush=True)
+                if self.live_typed:
+                    self._reconcile_typed("")
                 return
+            if self.mode == "edit":
+                command = self._maybe_clean(raw)
+                print("edit command: {}".format(command), flush=True)
+                result, problem = self._ollama_transform(command, self.selected_text)
+                if result is None:
+                    print(problem, flush=True)
+                    beep(self.settings, "error")
+                    if UI is not None:
+                        UI.set_status(problem)
+                        UI.show_main()
+                    return
+                wait_modifiers_released()
+                self.typer.ensure_target_foreground()
+                time.sleep(0.15)
+                # Selection should still be highlighted; typing/pasting
+                # replaces it. Paste is safest for long text.
+                if pyperclip is not None:
+                    pyperclip.copy(result)
+                    time.sleep(0.08)
+                    self.typer.send_ctrl_key(0x56)  # Ctrl+V
+                else:
+                    self.typer.type_text(result)
+                log_history(result[:500])
+                print("✓ edited: {}".format(result[:80]), flush=True)
+                beep(self.settings, "done")
+                return
+            raw = self._maybe_clean(raw)
             snippets = load_snippets()
             if raw.strip() in snippets:
                 raw = snippets[raw.strip()]
@@ -920,12 +1149,20 @@ class SimpleDictation:
             body = rendered[backspaces:]
             body = post_process(body, self.settings.get("auto_punctuation", True)) if body.strip() else body
             wait_modifiers_released()
-            if backspaces:
-                self.typer.backspace(backspaces)
+            if self.live_typed:
+                # Live mode: correct whatever is already on screen.
+                desired = (" " + body) if body and body[0] not in ".،؟!ء\n" else body
+                if backspaces:
+                    desired = self.live_typed[:max(0, len(self.live_typed) - backspaces)] + desired
+                self._reconcile_typed(desired)
+                self.live_typed = ""
+            else:
+                if backspaces:
+                    self.typer.backspace(backspaces)
+                if body:
+                    text = body if body[0] in ".،؟!ء\n" else " " + body
+                    self.typer.type_text(text)
             if body:
-                # Space before new sentence unless punctuation/newline.
-                text = body if body[0] in ".،؟!ء\n" else " " + body
-                self.typer.type_text(text)
                 self.history.append(body)
                 log_history(body)
             print("✓ done: {}".format(body or "(command executed)"), flush=True)
@@ -934,6 +1171,8 @@ class SimpleDictation:
             print("Something went wrong: {}".format(exc), flush=True)
             beep(self.settings, "error")
         finally:
+            self.mode = "dictation"
+            self.selected_text = ""
             with self.lock:
                 self.state = "idle"
             print("Ready. Waiting for Ctrl+Alt+D…", flush=True)
@@ -1051,9 +1290,16 @@ class ClipboardPage:
                        command=self._save_opts).pack(side="left", padx=4)
         tk.Checkbutton(opts, text="اضغط مطولًا للتكلم", variable=self.var_hold,
                        command=self._save_opts).pack(side="left", padx=4)
+        opts2 = tk.Frame(self.root); opts2.pack(pady=2)
+        self.var_clean = tk.BooleanVar(value=bool(settings.get("cleanup_fillers", True)))
+        self.var_live = tk.BooleanVar(value=bool(settings.get("live_typing", False)))
+        tk.Checkbutton(opts2, text="شيل التردد والتكرار (أأأ…)", variable=self.var_clean,
+                       command=self._save_opts).pack(side="left", padx=4)
+        tk.Checkbutton(opts2, text="كتابة حية وانت بتتكلم", variable=self.var_live,
+                       command=self._save_opts).pack(side="left", padx=4)
         tk.Label(self.root, text="قفل النافذة أو تصغيرها بيخفيها جنب الساعة (مش في شريط المهام ولا Alt+Tab)، والبرنامج شغال",
                  font=("Segoe UI", 9)).pack()
-        tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
+        tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة  •  Ctrl+Alt+E لتحرير النص المحدد بصوتك (لخص/ترجم/صحح)\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
                  font=("Segoe UI", 10), justify="center").pack(pady=2)
         frame = tk.Frame(self.root); frame.pack(fill="both", expand=True, padx=10, pady=8)
         self.listbox = tk.Listbox(frame, font=("Segoe UI", 11), activestyle="dotbox")
@@ -1065,6 +1311,7 @@ class ClipboardPage:
         tk.Button(btns, text="إدخال المحدد", font=("Segoe UI", 11), command=self._insert).pack(side="left", padx=4)
         tk.Button(btns, text="تثبيت / إلغاء تثبيت 📌", font=("Segoe UI", 11), command=self._toggle_pin).pack(side="left", padx=4)
         tk.Button(btns, text="نسخ", font=("Segoe UI", 11), command=self._copy).pack(side="left", padx=4)
+        tk.Button(btns, text="تفريغ ملف صوتي 🎧", font=("Segoe UI", 11), command=self._pick_file).pack(side="left", padx=4)
         self.items = []
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self.root.bind("<Unmap>", self._on_unmap)
@@ -1104,6 +1351,15 @@ class ClipboardPage:
             wait_modifiers_released()
             self.app.typer.type_text(text)
         threading.Thread(target=go, daemon=True).start()
+
+    def _pick_file(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            title="اختار ملف صوتي للتفريغ",
+            filetypes=[("ملفات صوتية", "*.mp3 *.wav *.m4a *.ogg *.opus *.flac *.aac *.wma *.mp4"),
+                       ("كل الملفات", "*.*")])
+        if path:
+            self.app.transcribe_file(path)
 
     def _copy(self):
         text = self._selected()
@@ -1158,6 +1414,8 @@ class ClipboardPage:
         self.settings["beep"] = bool(self.var_beep.get())
         self.settings["autostart"] = bool(self.var_auto.get())
         self.settings["hold_to_talk"] = bool(self.var_hold.get())
+        self.settings["cleanup_fillers"] = bool(self.var_clean.get())
+        self.settings["live_typing"] = bool(self.var_live.get())
         save_settings(self.settings)
         set_autostart(self.settings["autostart"])
         log("options saved: beep={} autostart={} hold={} (hold applies next start)".format(
@@ -1204,7 +1462,7 @@ def main():
     hotkey_str = str(settings.get("hotkey", "ctrl+alt+d"))
     clip_hotkey = str(settings.get("clipboard_hotkey", "ctrl+alt+v"))
     smoke = "--smoke" in sys.argv
-    log("BolaBoard v5.1 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
+    log("BolaBoard v5.2 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
     try:
         UI = ClipboardPage(app, settings)
     except Exception as exc:
@@ -1216,6 +1474,7 @@ def main():
         bindings[hotkey_str] = app.toggle
     if UI is not None:
         bindings[clip_hotkey] = UI.show
+    bindings[str(settings.get("edit_hotkey", "ctrl+alt+e"))] = app.edit_toggle
     if bindings:
         start_hotkeys(bindings)
     if UI is not None:

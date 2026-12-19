@@ -11,5 +11,10 @@
  "beam_size": 2,
  "hold_to_talk": false,
  "autostart": false,
- "start_hidden": true
+ "start_hidden": true,
+ "cleanup_fillers": true,
+ "live_typing": false,
+ "edit_hotkey": "ctrl+alt+e",
+ "ollama_url": "http://localhost:11434",
+ "ollama_model": ""
 }

@@ -1,8 +1,6 @@
 name: Build BolaBoard EXE
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 permissions:
   contents: write
 jobs:
