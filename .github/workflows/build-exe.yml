@@ -1,4 +1,4 @@
-name: Build BolaDictation EXE
+name: Build BolaBoard EXE
 on:
   workflow_dispatch:
   push:
@@ -17,19 +17,19 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "av>=12.3" 
+          python -m pip install "av>=12.3"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m pip install -r requirements.txt
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m pip install pyinstaller
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          python -c "import faster_whisper, ctranslate2, sounddevice, pynput, pystray; print('imports ok')"
+          python -c "import faster_whisper, ctranslate2, sounddevice, pynput, pystray, tkinter; print('imports ok')"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: Build EXE (onedir)
+      - name: Build EXE (onedir, windowed GUI)
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --onedir --console `
-            --name BolaDictation `
+          python -m PyInstaller --noconfirm --onedir --windowed `
+            --name BolaBoard `
             --collect-all faster_whisper `
             --collect-all ctranslate2 `
             --collect-all pystray `
@@ -37,27 +37,28 @@ jobs:
             --hidden-import pynput.mouse._win32 `
             main.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $ct2 = Get-ChildItem dist/BolaDictation -Recurse -Filter "ctranslate2.dll"
+          $ct2 = Get-ChildItem dist/BolaBoard -Recurse -Filter "ctranslate2.dll"
           if (-not $ct2) { Write-Error "ctranslate2 missing from bundle"; exit 1 }
-          Write-Host "Bundle verified: ctranslate2 present"
+          if (-not (Test-Path dist/BolaBoard/BolaBoard.exe)) { Write-Error "BolaBoard.exe missing"; exit 1 }
+          Write-Host "Bundle verified: BolaBoard.exe + ctranslate2 present"
       - name: Add settings + shortcut helper
         shell: pwsh
         run: |
-          Copy-Item settings.json dist/BolaDictation/settings.json
-          Copy-Item vocab.txt dist/BolaDictation/vocab.txt
-          Copy-Item snippets.json dist/BolaDictation/snippets.json
-          Copy-Item README.md dist/BolaDictation/README.md -ErrorAction SilentlyContinue
+          Copy-Item settings.json dist/BolaBoard/settings.json
+          Copy-Item vocab.txt dist/BolaBoard/vocab.txt
+          Copy-Item snippets.json dist/BolaBoard/snippets.json
+          Copy-Item README.md dist/BolaBoard/README.md -ErrorAction SilentlyContinue
           @'
           @echo off
-          powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\BolaDictation.lnk'); $s.TargetPath='%~dp0BolaDictation.exe'; $s.WorkingDirectory='%~dp0'; $s.Save()"
+          powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\BolaBoard.lnk'); $s.TargetPath='%~dp0BolaBoard.exe'; $s.WorkingDirectory='%~dp0'; $s.Save()"
           echo Shortcut created on Desktop.
           pause
-          '@ | Set-Content dist/BolaDictation/Create-Desktop-Shortcut.bat
-          Compress-Archive -Path dist/BolaDictation -DestinationPath BolaDictation-Windows.zip
-          Get-Item BolaDictation-Windows.zip | Select-Object Name, Length
+          '@ | Set-Content dist/BolaBoard/Create-Desktop-Shortcut.bat
+          Compress-Archive -Path dist/BolaBoard -DestinationPath BolaBoard-Windows.zip
+          Get-Item BolaBoard-Windows.zip | Select-Object Name, Length
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.0
-          name: BolaDictation v2.0.0
-          files: BolaDictation-Windows.zip
+          tag_name: v3.0.0
+          name: BolaBoard for Windows v3.0.0
+          files: BolaBoard-Windows.zip

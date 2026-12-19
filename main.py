@@ -1,5 +1,5 @@
 """
-BolaDictation v2 — free, fully local Egyptian-Arabic dictation for Windows.
+BolaBoard v3 — free, fully local Egyptian-Arabic dictation for Windows.
 
 Press Ctrl+Alt+D anywhere, speak Egyptian Arabic, text appears LIVE while
 you talk; press Ctrl+Alt+D again to finish.
@@ -20,7 +20,7 @@ Voice commands (spoken, never typed):
                                        insert . ، ؟ ! ء
   (also: اعمل هنا نقطة / حط هنا فاصلة / اعمل همزة ...)
 
-Run:  BolaDictation.exe   (or: py main.py)
+Run:  BolaBoard.exe
 """
 
 import glob
@@ -88,6 +88,15 @@ else:
     APP_DIR = Path(__file__).resolve().parent
 SETTINGS_PATH = APP_DIR / "settings.json"
 HISTORY_PATH = APP_DIR / "history.txt"
+LOG_PATH = APP_DIR / "bolaboard.log"
+DIAG = {"hotkey_registered": "unknown", "hotkey_method": "-", "last_hotkey": "never",
+        "last_error": "-", "model": "-", "device": "-", "mic": "-"}
+def log(msg):
+    line = "[{}] {}".format(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as fh: fh.write(line+"\n")
+    except Exception: pass
 
 # Egyptian-dialect fine-tune of Whisper large-v3 (CTranslate2 int8, ~1.6 GB).
 # Reported Egyptian WER 23.9% vs 38.5% for stock large-v3 on the author's
@@ -480,7 +489,8 @@ class DictationApp:
         self.typed = ""            # what is currently on screen from this session
         self.history = []          # inserted sentences, for delete commands
         self.stop_stream = threading.Event()
-        self.indicator = Indicator(settings.get("visual_indicator", True))
+        self.indicator = None
+        self.on_status = lambda text, color='#888888': None
 
     # -- model --------------------------------------------------------------
     @staticmethod
@@ -491,7 +501,7 @@ class DictationApp:
         except Exception:
             return False
 
-    def load_model(self):
+    def load_model(self, progress_cb=None):
         if self.model is not None:
             return True
         try:
@@ -513,9 +523,21 @@ class DictationApp:
                 print("Loading speech model '{}' on {} ({}) ...".format(m_name, m_dev, m_comp))
                 print("(First run only: the model downloads from Hugging Face,")
                 print(" about 1.6 GB. After that it works fully offline.)")
+                if "/" in m_name:
+                    try:
+                        from huggingface_hub import snapshot_download
+                        from tqdm.auto import tqdm as _tqdm
+                        class _Progress(_tqdm):
+                            def update(self, n=1):
+                                super().update(n)
+                                if progress_cb and self.total:
+                                    progress_cb(min(100, int(self.n*100/self.total)))
+                        snapshot_download(m_name, tqdm_class=_Progress)
+                    except Exception as dl_exc:
+                        log("model pre-download note: {}".format(dl_exc))
                 self.model = WhisperModel(m_name, device=m_dev, compute_type=m_comp)
                 self.active_model = m_name
-                print("Model ready ({} on {}).".format(m_name, m_dev))
+                DIAG["model"]=m_name; DIAG["device"]=m_dev; log("Model ready ({} on {})".format(m_name, m_dev))
                 return True
             except Exception as exc:
                 print("Could not load '{}' on {}: {}".format(m_name, m_dev, exc))
@@ -658,9 +680,8 @@ class DictationApp:
                 return
             wait_modifiers_released()
             if self.start_recording():
-                self.indicator.set("#e53935")
-                print("● recording… speak now, text appears live. "
-                      "Press the shortcut again to finish.")
+                
+                log("recording started"); self.on_status("● بيسجل… اتكلم، ودوس الاختصار تاني لما تخلص", "#e53935")
                 beep(self.settings, "start")
                 if self.settings.get("streaming", True):
                     self.stop_stream.clear()
@@ -693,9 +714,9 @@ class DictationApp:
             if final_text.strip():
                 self.history.append(final_text)
                 log_history(final_text)
-            self.indicator.set("#888888")
+            self.on_status("جاهز — دوس Ctrl+Alt+D واتكلم", "#2e7d32")
             beep(self.settings, "done")
-            print("✓ done: {}".format(final_text or "(command executed)"))
+            log("done: {}".format(final_text or "(command executed)"))
         except Exception as exc:
             print("Something went wrong: {}".format(exc))
         finally:
@@ -723,7 +744,7 @@ def to_pynput_hotkey(hotkey_str):
     return "+".join(parts)
 
 
-def start_tray(app, settings):
+def start_tray(app, settings, gui=None):
     """Optional tray icon; never break dictation if it fails."""
     try:
         import pystray
@@ -733,10 +754,11 @@ def start_tray(app, settings):
         d.ellipse((22, 10, 42, 38), fill=(255, 255, 255))
         d.rectangle((29, 38, 35, 52), fill=(255, 255, 255))
         menu = pystray.Menu(
+            pystray.MenuItem("فتح BolaBoard", lambda: gui and gui.root.after(0, gui.root.deiconify)),
             pystray.MenuItem("بدء / إيقاف الإملاء", lambda: app.toggle()),
             pystray.MenuItem("خروج", lambda icon: (icon.stop(), os._exit(0))),
         )
-        icon = pystray.Icon("BolaDictation", img, "BolaDictation — Ctrl+Alt+D", menu)
+        icon = pystray.Icon("BolaBoard", img, "BolaBoard — Ctrl+Alt+D", menu)
         threading.Thread(target=icon.run, daemon=True).start()
     except Exception:
         pass
@@ -825,12 +847,19 @@ class ClipboardHistory:
                 self.items = self.items[:50]
 
     def show_picker(self):
+        root = getattr(self, "gui_root", None)
+        if root is not None:
+            try:
+                root.after(0, self._picker); return
+            except Exception:
+                pass
         threading.Thread(target=self._picker, daemon=True).start()
 
     def _picker(self):
         try:
             import tkinter as tk
-            root = tk.Tk()
+            parent = getattr(self, "gui_root", None)
+            root = tk.Toplevel(parent) if parent is not None else tk.Tk()
             root.title("الحافظة وكلامك اللي فات — دوس على أي عنصر عشان يتلصق")
             root.attributes("-topmost", True)
             root.geometry("520x480")
@@ -861,7 +890,8 @@ class ClipboardHistory:
                                 command=lambda t=text, p=is_pinned, r=root:
                                 (self._toggle_pin(t, p), r.destroy(), self.show_picker()))
                 pin.pack(side="right")
-            root.mainloop()
+            if parent is None:
+                root.mainloop()
         except Exception as exc:
             print("Clipboard picker failed: {}".format(exc))
 
@@ -885,11 +915,11 @@ def set_autostart(enabled):
         if enabled:
             target = sys.executable if getattr(sys, "frozen", False) else \
                 '"{}" "{}"'.format(sys.executable, Path(__file__).resolve())
-            winreg.SetValueEx(key, "BolaDictation", 0, winreg.REG_SZ,
+            winreg.SetValueEx(key, "BolaBoard", 0, winreg.REG_SZ,
                               '"{}"'.format(target) if getattr(sys, "frozen", False) else target)
         else:
             try:
-                winreg.DeleteValue(key, "BolaDictation")
+                winreg.DeleteValue(key, "BolaBoard")
             except FileNotFoundError:
                 pass
         winreg.CloseKey(key)
@@ -925,47 +955,233 @@ def hold_to_talk_listener(app, hotkey_str):
     return listener
 
 
+# ---------------------------------------------------------------------------
+# Win32 RegisterHotKey — layout-independent (pynput matches the typed
+# character, so Ctrl+Alt+D silently dies when the keyboard is in Arabic;
+# RegisterHotKey uses virtual-key codes and works in any language).
+# ---------------------------------------------------------------------------
+VK_MAP = {chr(c): c - 32 for c in range(ord('a'), ord('z') + 1)}
+VK_MAP.update({str(i): 0x30 + i for i in range(10)})
+VK_MAP.update({"f{}".format(i): 0x70 + i - 1 for i in range(1, 13)})
+VK_MAP.update({"space": 0x20, "tab": 0x09, "enter": 0x0D, "esc": 0x1B})
+MOD_MAP = {"ctrl": 0x0002, "control": 0x0002, "alt": 0x0001,
+           "shift": 0x0004, "win": 0x0008, "cmd": 0x0008}
+
+def parse_hotkey(hotkey_str):
+    mods, vk = 0, None
+    for token in hotkey_str.lower().split("+"):
+        token = token.strip()
+        if token in MOD_MAP:
+            mods |= MOD_MAP[token]
+        elif token in VK_MAP:
+            vk = VK_MAP[token]
+    return mods, vk
+
+class Win32Hotkeys:
+    """RegisterHotKey + GetMessage loop on its own thread."""
+    def __init__(self, bindings):
+        # bindings: {hotkey_str: callback}
+        self.bindings = bindings
+        self.ok = False
+        self.thread = None
+
+    def start(self):
+        if sys.platform != "win32":
+            return False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        time.sleep(0.4)
+        return self.ok
+
+    def _run(self):
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        callbacks = {}
+        for idx, (hotkey_str, cb) in enumerate(self.bindings.items(), start=1):
+            mods, vk = parse_hotkey(hotkey_str)
+            if vk is None:
+                log("hotkey parse failed: {}".format(hotkey_str)); continue
+            if user32.RegisterHotKey(None, idx, mods | 0x4000, vk):  # MOD_NOREPEAT
+                callbacks[idx] = (hotkey_str, cb)
+                log("RegisterHotKey OK: {} (id={})".format(hotkey_str, idx))
+            else:
+                err = ctypes.get_last_error()
+                DIAG["last_error"] = "RegisterHotKey {} failed, Win32 error {}".format(hotkey_str, err)
+                log(DIAG["last_error"] + " (1409 = already taken by another app)")
+        self.ok = bool(callbacks)
+        DIAG["hotkey_registered"] = "OK" if self.ok else "FAILED"
+        DIAG["hotkey_method"] = "Win32 RegisterHotKey"
+        if not callbacks:
+            return
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0312:  # WM_HOTKEY
+                hotkey_str, cb = callbacks.get(msg.wParam, (None, None))
+                if cb:
+                    DIAG["last_hotkey"] = datetime.now().strftime("%H:%M:%S")
+                    log("hotkey pressed: {}".format(hotkey_str))
+                    threading.Thread(target=cb, daemon=True).start()
+
+def start_hotkeys(bindings):
+    """Win32 first; pynput only as fallback."""
+    win = Win32Hotkeys(bindings)
+    if win.start():
+        return win
+    log("RegisterHotKey unavailable/failed — falling back to pynput")
+    DIAG["hotkey_method"] = "pynput fallback"
+    try:
+        hk = pynput_keyboard.GlobalHotKeys(
+            {to_pynput_hotkey(k): v for k, v in bindings.items()})
+        hk.start()
+        DIAG["hotkey_registered"] = "OK (pynput)"
+        return hk
+    except Exception as exc:
+        DIAG["hotkey_registered"] = "FAILED"
+        DIAG["last_error"] = str(exc)
+        log("pynput hotkeys failed: {}".format(exc))
+        return None
+
+# ---------------------------------------------------------------------------
+# GUI — one Tk root on the main thread
+# ---------------------------------------------------------------------------
+class BolaBoardGUI:
+    def __init__(self, app, settings, history):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk = tk, ttk
+        self.app, self.settings, self.history = app, settings, history
+        self.root = tk.Tk()
+        self.root.title("BolaBoard — إملاء مصري")
+        self.root.geometry("460x430")
+        self.root.attributes("-topmost", False)
+        tk.Label(self.root, text="BolaBoard", font=("Segoe UI", 20, "bold")).pack(pady=(14, 2))
+        tk.Label(self.root, text="دوس Ctrl+Alt+D في أي برنامج واتكلم مصري").pack()
+        self.dot = tk.Canvas(self.root, width=26, height=26, highlightthickness=0)
+        self.dot.pack(pady=8)
+        self._dot_id = self.dot.create_oval(4, 4, 22, 22, fill="#f9a825")
+        self.status = tk.Label(self.root, text="بيحمّل الموديل…", wraplength=420)
+        self.status.pack(pady=4)
+        self.progress = ttk.Progressbar(self.root, length=380, maximum=100)
+        self.progress.pack(pady=6)
+        self.toggle_btn = tk.Button(self.root, text="🎤 بدء / إيقاف الإملاء",
+                                    font=("Segoe UI", 13, "bold"), height=2,
+                                    command=self.app.toggle)
+        self.toggle_btn.pack(fill="x", padx=30, pady=8)
+        row = tk.Frame(self.root); row.pack(pady=4)
+        tk.Button(row, text="📋 الحافظة وكلامي اللي فات",
+                  command=lambda: self.history and self.history.show_picker()).pack(side="left", padx=4)
+        tk.Button(row, text="🩺 تشخيص", command=self.show_diagnostics).pack(side="left", padx=4)
+        tk.Label(self.root, text="أوامر صوتية: امسح الجملة الأخيرة • نقطة • فاصلة • سطر جديد",
+                 wraplength=420, fg="#555555").pack(pady=8)
+        app.on_status = self.set_status
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _close(self):
+        self.root.withdraw()  # keep running in tray; exit from tray menu
+
+    def set_status(self, text, color="#888888"):
+        def apply():
+            self.status.config(text=text)
+            self.dot.itemconfig(self._dot_id, fill=color)
+        try:
+            self.root.after(0, apply)
+        except Exception:
+            pass
+
+    def set_progress(self, pct):
+        try:
+            self.root.after(0, lambda: self.progress.config(value=pct))
+        except Exception:
+            pass
+
+    def diagnostics_text(self):
+        mic = "-"
+        try:
+            dev = sd.query_devices(kind="input")
+            mic = dev["name"]
+        except Exception as exc:
+            mic = "error: {}".format(exc)
+        DIAG["mic"] = mic
+        lines = [
+            "BolaBoard diagnostics — {}".format(datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            "hotkey: {} via {}".format(DIAG["hotkey_registered"], DIAG["hotkey_method"]),
+            "last hotkey press: {}".format(DIAG["last_hotkey"]),
+            "model: {} on {}".format(DIAG["model"], DIAG["device"]),
+            "microphone: {}".format(mic),
+            "app state: {}".format(self.app.state),
+            "last error: {}".format(DIAG["last_error"]),
+            "log file: {}".format(LOG_PATH),
+            "frozen exe: {}".format(bool(getattr(sys, "frozen", False))),
+        ]
+        return "\n".join(lines)
+
+    def show_diagnostics(self):
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.title("تشخيص BolaBoard")
+        win.geometry("520x420")
+        win.attributes("-topmost", True)
+        text = tk.Text(win, height=14, wrap="word")
+        text.pack(fill="both", expand=True, padx=8, pady=8)
+        text.insert("1.0", self.diagnostics_text())
+        text.config(state="disabled")
+        row = tk.Frame(win); row.pack(pady=6)
+        def copy_diag():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.diagnostics_text())
+            self.set_status("اتنسخ التشخيص — الصقه في الشات", "#2e7d32")
+        def mic_test():
+            try:
+                rec = sd.rec(int(2 * SAMPLE_RATE), samplerate=SAMPLE_RATE,
+                             channels=1, dtype="float32")
+                sd.wait()
+                level = float(abs(rec).max()) if len(rec) else 0.0
+                msg = "مستوى المايك: {:.0%} {}".format(level, "تمام ✅" if level > 0.02 else "ضعيف/صامت ⚠️ اتكلم أقرب للمايك")
+            except Exception as exc:
+                msg = "المايك فشل: {}".format(exc)
+            log(msg); self.set_status(msg, "#1565c0")
+        def typing_test():
+            self.set_status("اختبار الكتابة بعد 3 ثواني — دوس في أي مكان للكتابة", "#1565c0")
+            def run():
+                time.sleep(3)
+                ok = self.app.typer.type_text("اختبار كتابة من BolaBoard — تمام ✅")
+                log("typing test sent, ok={}".format(ok))
+            threading.Thread(target=run, daemon=True).start()
+        tk.Button(row, text="نسخ التشخيص", command=copy_diag).pack(side="left", padx=4)
+        tk.Button(row, text="🎤 اختبار المايك (ثانيتين)", command=lambda: threading.Thread(target=mic_test, daemon=True).start()).pack(side="left", padx=4)
+        tk.Button(row, text="⌨ اختبار الكتابة", command=typing_test).pack(side="left", padx=4)
+
+    def run(self):
+        self.root.mainloop()
+
 def main():
     settings = load_settings()
     app = DictationApp(settings)
     hotkey_str = str(settings.get("hotkey", "ctrl+alt+d"))
-    print("=" * 60)
-    print(" BolaDictation v2 — Egyptian Arabic, local & free")
-    print(" Model: {}".format(settings.get("model")))
-    print(" Shortcut: {}  (press, speak, press again)".format(
-        hotkey_str.upper().replace("+", " + ")))
-    print(" Text appears live while you speak, in any app.")
-    print(" Voice commands: امسح الجملة الأخيرة | امسح آخر كلمة | سطر جديد")
-    print("                 نقطة | فاصلة | علامة استفهام | علامة تعجب | همزة")
-    print(" Close this window or press Ctrl+C here to quit.")
-    print("=" * 60)
-    app.load_model()
-    start_tray(app, settings)
+    log("BolaBoard v3 starting; hotkey={}".format(hotkey_str))
+    history = ClipboardHistory(app) if settings.get("clipboard_history", True) and pyperclip is not None else None
+    gui = BolaBoardGUI(app, settings, history)
+    if history is not None:
+        history.gui_root = gui.root
+    start_tray(app, settings, gui)
     if settings.get("autostart"):
         set_autostart(True)
-    bindings = {}
-    if not settings.get("hold_to_talk"):
-        bindings[to_pynput_hotkey(hotkey_str)] = app.toggle
-    else:
+    bindings = {hotkey_str: app.toggle}
+    if history is not None:
+        bindings["ctrl+alt+v"] = history.show_picker
+    if settings.get("hold_to_talk"):
         hold_to_talk_listener(app, hotkey_str)
-        print("Hold-to-talk ON: hold {} while speaking.".format(hotkey_str.upper()))
-    if settings.get("clipboard_history", True) and pyperclip is not None:
-        history = ClipboardHistory(app)
-        bindings["<ctrl>+<alt>+v"] = history.show_picker
-        print("Clipboard history: Ctrl+Alt+V")
-    hotkeys = pynput_keyboard.GlobalHotKeys(bindings)
-    hotkeys.start()
-    print("Ready. Waiting for the shortcut…")
-    try:
-        hotkeys.join()
-    except KeyboardInterrupt:
-        print("\nBye.")
-    finally:
-        try:
-            hotkeys.stop()
-        except Exception:
-            pass
-
+    start_hotkeys(bindings)
+    def load():
+        gui.set_status("بيحمّل الموديل… أول مرة بس بيتحمل حوالي 1.6 جيجا", "#f9a825")
+        if app.load_model(progress_cb=gui.set_progress):
+            gui.set_progress(100)
+            gui.set_status("جاهز ✅ دوس Ctrl+Alt+D في أي برنامج واتكلم", "#2e7d32")
+        else:
+            gui.set_status("الموديل ما اتحملش — افتح التشخيص", "#e53935")
+    threading.Thread(target=load, daemon=True).start()
+    gui.run()
 
 if __name__ == "__main__":
     main()

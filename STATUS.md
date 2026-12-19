@@ -201,3 +201,10 @@
   والإعدادات مهيأة لكلمات إنجليزي وسط الكلام. لو الإنجليزي ضعف في
   تجربة بولا، البديل الجاهز في settings.json هو large-v3-turbo العادي
   أو موديل Seif-Eldeen medium المخصص للمصري/إنجليزي.
+
+## v3.0.0 (2026-12-19)
+- Full GUI window (tkinter, windowed exe — no CMD), Arabic labels, big start/stop button.
+- Hotkey fix: Win32 RegisterHotKey (virtual-key codes, keyboard-layout independent) replaces pynput GlobalHotKeys as primary; pynput fallback. Likely v2 cause: pynput matches typed character, so Ctrl+Alt+D dies under Arabic layout.
+- Built-in diagnostics (🩺 تشخيص): hotkey registered/method, last press, model/device, mic + level test, typing test, log path (bolaboard.log), copy-diagnostics.
+- First-run model download progress bar in GUI.
+- Renamed everything to BolaBoard: repo BolaBoard-Windows, BolaBoard.exe, BolaBoard-Windows.zip. (iOS repo already owns the plain BolaBoard name.)
