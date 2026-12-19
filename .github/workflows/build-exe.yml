@@ -40,7 +40,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $dlls = Get-ChildItem dist/BolaDictation -Recurse -Filter "cublas64_12.dll"
           if (-not $dlls) { Write-Error "cublas DLL missing from bundle"; exit 1 }
-          $ct2 = Get-ChildItem dist/BolaDictation -Recurse -Filter "ctranslate2*.pyd"
+          $ct2 = Get-ChildItem dist/BolaDictation -Recurse -Filter "ctranslate2.dll"
           if (-not $ct2) { Write-Error "ctranslate2 missing from bundle"; exit 1 }
           Write-Host "Bundle verified: cublas + ctranslate2 present"
       - name: Add settings + shortcut helper
