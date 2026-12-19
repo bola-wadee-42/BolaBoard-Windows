@@ -17,6 +17,8 @@ jobs:
         shell: pwsh
         run: |
           py -m pip install --upgrade pip
+          py -m pip install "av>=12.3" 
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           py -m pip install -r requirements.txt
           if ($LASTEXITCODE -ne 0) { exit 1 }
           py -m pip install pyinstaller
