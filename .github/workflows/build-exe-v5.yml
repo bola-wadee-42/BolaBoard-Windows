@@ -1,4 +1,4 @@
-name: Build BolaBoard EXE v5.2
+name: Build BolaBoard EXE v5.3
 on:
   workflow_dispatch:
   push:
@@ -58,6 +58,7 @@ jobs:
           Copy-Item exe/settings.json dist/BolaBoard/settings.json -Force
           Copy-Item exe/vocab.txt dist/BolaBoard/vocab.txt
           Copy-Item exe/snippets.json dist/BolaBoard/snippets.json
+          Copy-Item exe/corrections.json dist/BolaBoard/corrections.json
           Copy-Item exe/README.md dist/BolaBoard/README.md
           Copy-Item exe/icon.png dist/BolaBoard/icon.png
           Copy-Item exe/icon.ico dist/BolaBoard/icon.ico

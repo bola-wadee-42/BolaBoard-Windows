@@ -92,6 +92,7 @@ DEFAULT_SETTINGS = {
     "beep": True,
     "voice_commands": True,
     "beam_size": 2,
+    "accuracy_mode": "accuracy",  # "accuracy" (دقة) or "speed" (سرعة)
     "hold_to_talk": False,
     "autostart": False,
     "start_hidden": True,
@@ -101,7 +102,7 @@ DEFAULT_SETTINGS = {
     "edit_hotkey": "ctrl+alt+e",
     "ollama_url": "http://localhost:11434",
     "ollama_model": "",
-    "initial_prompt": "كلام باللهجة المصرية العامية، وممكن يكون فيه كلمات إنجليزي في النص زي ما بنتكلم في مصر.",
+    "initial_prompt": "كلام باللهجة المصرية العامية زي ما بنتكلم في مصر، وممكن يكون فيه كلمات إنجليزي في النص. كلمات بتتقال كتير: BolaBoard، منظومة التمام، الموقف اليومي، مأمورية، مأمورية ثابتة، نبطشية، راحة، عارضة، سنوي، ملحق، تمام، AltStore، LiveContainer، واتوسي، آيفون، لابتوب.",
 }
 FALLBACKS = [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
 SAMPLE_RATE = 16000
@@ -121,10 +122,14 @@ except ImportError as exc:
     sys.exit(1)
 
 try:
-    from cleanup import clean_fillers
+    from cleanup import apply_corrections, clean_fillers, preprocess_audio
 except Exception:
     def clean_fillers(t):
         return t
+    def apply_corrections(t, c):
+        return t
+    def preprocess_audio(a, sample_rate=16000):
+        return a
 
 try:
     import pyperclip
@@ -177,6 +182,31 @@ def load_snippets():
     except Exception:
         pass
     return {}
+
+
+def load_corrections():
+    """corrections.json: {"wrong as heard": "right"} — Bola's own fixes,
+    applied after transcription and fed back into the prompt."""
+    try:
+        p = APP_DIR / "corrections.json"
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k).strip(): str(v).strip()
+                        for k, v in data.items() if str(k).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def save_corrections(corrections):
+    try:
+        (APP_DIR / "corrections.json").write_text(
+            json.dumps(corrections, ensure_ascii=False, indent=1),
+            encoding="utf-8")
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -863,28 +893,51 @@ class SimpleDictation:
     def _cb(self, indata, frames, time_info, status):
         self.frames.append(indata.copy())
 
+    def _prompt(self):
+        prompt = self.settings.get("initial_prompt") or ""
+        extra = list(load_vocab())
+        # words Bola corrected before bias recognition toward the fix
+        for right in load_corrections().values():
+            if right and right not in extra:
+                extra.append(right)
+        if extra:
+            prompt = (prompt + " كلمات مهمة: " + "، ".join(extra[:60])).strip()
+        return prompt or None
+
+    def _decode_params(self, beam=None):
+        """سرعة/دقة: accuracy = beam 5 + temperature fallback + context;
+        speed = beam from settings (2). Live typing passes beam=1."""
+        if beam is not None:
+            return {"beam_size": int(beam), "temperature": 0,
+                    "condition_on_previous_text": False,
+                    "vad_parameters": {"min_silence_duration_ms": 300}}
+        if str(self.settings.get("accuracy_mode", "accuracy")).lower() == "speed":
+            return {"beam_size": int(self.settings.get("beam_size", 2)),
+                    "temperature": 0, "condition_on_previous_text": False,
+                    "vad_parameters": {"min_silence_duration_ms": 300}}
+        return {"beam_size": 5, "best_of": 5,
+                "temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                "condition_on_previous_text": True,
+                # gentler VAD: do not clip a quiet first word
+                "vad_parameters": {"threshold": 0.35,
+                                   "min_silence_duration_ms": 500,
+                                   "speech_pad_ms": 400}}
+
     def _transcribe_audio(self, audio, beam=None):
         language = self.settings.get("language", "ar")
         if isinstance(language, str) and language.lower() == "auto":
             language = None
-        prompt = self.settings.get("initial_prompt") or ""
-        vocab = load_vocab()
-        if vocab:
-            prompt = (prompt + " كلمات مهمة: " + "، ".join(vocab)).strip()
         segments, _ = self.model.transcribe(
-            audio, language=language,
-            beam_size=int(beam or self.settings.get("beam_size", 2)),
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
-            temperature=0, condition_on_previous_text=False,
-            without_timestamps=True,
-            initial_prompt=prompt or None, no_speech_threshold=0.6)
+            preprocess_audio(audio, SAMPLE_RATE), language=language,
+            vad_filter=True, without_timestamps=True,
+            initial_prompt=self._prompt(), no_speech_threshold=0.6,
+            **self._decode_params(beam))
         return "".join(s.text for s in segments).strip()
 
     def _maybe_clean(self, text):
         if self.settings.get("cleanup_fillers", True):
-            return clean_fillers(text)
-        return text
+            text = clean_fillers(text)
+        return apply_corrections(text, load_corrections())
 
     # -- live typing (optional, default OFF) -------------------------------
     def _live_loop(self):
@@ -1016,10 +1069,8 @@ class SimpleDictation:
                     language = None
                 segments, _ = self.model.transcribe(
                     str(path), language=language,
-                    beam_size=int(self.settings.get("beam_size", 2)),
-                    vad_filter=True, temperature=0,
-                    condition_on_previous_text=False,
-                    initial_prompt=self.settings.get("initial_prompt") or None)
+                    vad_filter=True, initial_prompt=self._prompt(),
+                    **self._decode_params())
                 parts = [self._maybe_clean(s.text.strip()) for s in segments]
                 text = "\n".join(p for p in parts if p).strip()
                 if not text:
@@ -1297,6 +1348,16 @@ class ClipboardPage:
                        command=self._save_opts).pack(side="left", padx=4)
         tk.Checkbutton(opts2, text="كتابة حية وانت بتتكلم", variable=self.var_live,
                        command=self._save_opts).pack(side="left", padx=4)
+        opts3 = tk.Frame(self.root); opts3.pack(pady=2)
+        tk.Label(opts3, text="وضع الإملاء:", font=("Segoe UI", 10)).pack(side="left", padx=4)
+        self.var_mode = tk.StringVar(
+            value="speed" if str(settings.get("accuracy_mode", "accuracy")).lower() == "speed" else "accuracy")
+        tk.Radiobutton(opts3, text="دقة أعلى 🎯", variable=self.var_mode,
+                       value="accuracy", command=self._save_opts).pack(side="left", padx=4)
+        tk.Radiobutton(opts3, text="سرعة ⚡", variable=self.var_mode,
+                       value="speed", command=self._save_opts).pack(side="left", padx=4)
+        tk.Button(opts3, text="تصحيحاتي ✏️", font=("Segoe UI", 10),
+                  command=self._open_corrections).pack(side="left", padx=8)
         tk.Label(self.root, text="قفل النافذة أو تصغيرها بيخفيها جنب الساعة (مش في شريط المهام ولا Alt+Tab)، والبرنامج شغال",
                  font=("Segoe UI", 9)).pack()
         tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة  •  Ctrl+Alt+E لتحرير النص المحدد بصوتك (لخص/ترجم/صحح)\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
@@ -1351,6 +1412,46 @@ class ClipboardPage:
             wait_modifiers_released()
             self.app.typer.type_text(text)
         threading.Thread(target=go, daemon=True).start()
+
+    def _open_corrections(self):
+        """تصحيحاتي: wrong-as-heard -> right. Saved in corrections.json,
+        applied to every dictation and fed into recognition."""
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.title("BolaBoard — تصحيحاتي")
+        win.geometry("460x420")
+        tk.Label(win, text="لو البرنامج سمع كلمة غلط، اكتبها زي ما سمعها واكتب الصح، وهيتصلح لوحده كل مرة بعد كده",
+                 font=("Segoe UI", 10), justify="center").pack(pady=8)
+        lb = tk.Listbox(win, font=("Segoe UI", 11))
+        lb.pack(fill="both", expand=True, padx=10)
+        corrections = load_corrections()
+        def redraw():
+            lb.delete(0, "end")
+            for wrong in sorted(corrections):
+                lb.insert("end", "{}  ←  {}".format(corrections[wrong], wrong))
+        redraw()
+        row = tk.Frame(win); row.pack(pady=6)
+        tk.Label(row, text="سمعها:").pack(side="left")
+        e_wrong = tk.Entry(row, width=16, font=("Segoe UI", 11)); e_wrong.pack(side="left", padx=4)
+        tk.Label(row, text="الصح:").pack(side="left")
+        e_right = tk.Entry(row, width=16, font=("Segoe UI", 11)); e_right.pack(side="left", padx=4)
+        def add():
+            wrong, right = e_wrong.get().strip(), e_right.get().strip()
+            if wrong and right:
+                corrections[wrong] = right
+                save_corrections(corrections); redraw()
+                e_wrong.delete(0, "end"); e_right.delete(0, "end")
+                log("correction added: {} -> {}".format(wrong, right))
+        def delete():
+            sel = lb.curselection()
+            if sel:
+                wrong = sorted(corrections)[sel[0]]
+                del corrections[wrong]
+                save_corrections(corrections); redraw()
+        btns = tk.Frame(win); btns.pack(pady=6)
+        tk.Button(btns, text="إضافة", font=("Segoe UI", 11), command=add).pack(side="left", padx=4)
+        tk.Button(btns, text="مسح المحدد", font=("Segoe UI", 11), command=delete).pack(side="left", padx=4)
+        tk.Button(btns, text="قفل", font=("Segoe UI", 11), command=win.destroy).pack(side="left", padx=4)
 
     def _pick_file(self):
         from tkinter import filedialog
@@ -1416,6 +1517,7 @@ class ClipboardPage:
         self.settings["hold_to_talk"] = bool(self.var_hold.get())
         self.settings["cleanup_fillers"] = bool(self.var_clean.get())
         self.settings["live_typing"] = bool(self.var_live.get())
+        self.settings["accuracy_mode"] = self.var_mode.get()
         save_settings(self.settings)
         set_autostart(self.settings["autostart"])
         log("options saved: beep={} autostart={} hold={} (hold applies next start)".format(
@@ -1462,7 +1564,7 @@ def main():
     hotkey_str = str(settings.get("hotkey", "ctrl+alt+d"))
     clip_hotkey = str(settings.get("clipboard_hotkey", "ctrl+alt+v"))
     smoke = "--smoke" in sys.argv
-    log("BolaBoard v5.2 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
+    log("BolaBoard v5.3 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
     try:
         UI = ClipboardPage(app, settings)
     except Exception as exc:

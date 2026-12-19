@@ -7,7 +7,7 @@
  "compute_type": "auto",
  "beep": true,
  "voice_commands": true,
- "initial_prompt": "كلام باللهجة المصرية العامية، وممكن يكون فيه كلمات إنجليزي في النص زي ما بنتكلم في مصر.",
+ "initial_prompt": "كلام باللهجة المصرية العامية زي ما بنتكلم في مصر، وممكن يكون فيه كلمات إنجليزي في النص. كلمات بتتقال كتير: BolaBoard، منظومة التمام، الموقف اليومي، مأمورية، مأمورية ثابتة، نبطشية، راحة، عارضة، سنوي، ملحق، تمام، AltStore، LiveContainer، واتوسي، آيفون، لابتوب.",
  "beam_size": 2,
  "hold_to_talk": false,
  "autostart": false,
@@ -16,5 +16,6 @@
  "live_typing": false,
  "edit_hotkey": "ctrl+alt+e",
  "ollama_url": "http://localhost:11434",
- "ollama_model": ""
+ "ollama_model": "",
+ "accuracy_mode": "accuracy"
 }
