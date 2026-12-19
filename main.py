@@ -104,7 +104,7 @@ DEFAULT_SETTINGS = {
     "beep": True,
     "streaming": True,           # live text while speaking
     "voice_commands": True,
-    "initial_prompt": "كلام باللهجة المصرية العامية، زي ما بنتكلم في مصر كل يوم.",
+    "initial_prompt": "كلام باللهجة المصرية العامية، وممكن يكون فيه كلمات إنجليزي في النص زي ما بنتكلم في مصر.",
     "hold_to_talk": False,       # True: hold Ctrl+Alt+D while speaking
     "visual_indicator": True,    # small floating dot: red=recording
     "clipboard_history": True,   # Ctrl+Alt+V opens history picker
@@ -831,11 +831,23 @@ class ClipboardHistory:
         try:
             import tkinter as tk
             root = tk.Tk()
-            root.title("الحافظة — دوس على أي عنصر عشان يتلصق")
+            root.title("الحافظة وكلامك اللي فات — دوس على أي عنصر عشان يتلصق")
             root.attributes("-topmost", True)
             root.geometry("520x480")
+            dictated = []
+            try:
+                if HISTORY_PATH.exists():
+                    for line in HISTORY_PATH.read_text(encoding="utf-8").splitlines()[-40:]:
+                        text = line.split("] ", 1)[-1].strip()
+                        if text:
+                            dictated.append(text)
+                    dictated.reverse()
+            except Exception:
+                pass
             entries = [("📌 " + p, p, True) for p in self.pinned] + \
-                      [(t, t, False) for t in self.items if t not in self.pinned]
+                      [(t, t, False) for t in self.items if t not in self.pinned] + \
+                      [("🎤 " + t, t, False) for t in dictated
+                       if t not in self.pinned and t not in self.items]
             if not entries:
                 tk.Label(root, text="الحافظة فاضية لسه").pack(pady=20)
             for label, text, is_pinned in entries[:40]:

@@ -8,7 +8,7 @@
   "beep": true,
   "streaming": true,
   "voice_commands": true,
-  "initial_prompt": "كلام باللهجة المصرية العامية، زي ما بنتكلم في مصر كل يوم.",
+  "initial_prompt": "كلام باللهجة المصرية العامية، وممكن يكون فيه كلمات إنجليزي في النص زي ما بنتكلم في مصر.",
   "hold_to_talk": false,
   "visual_indicator": true,
   "clipboard_history": true,
