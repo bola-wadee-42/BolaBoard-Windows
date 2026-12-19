@@ -98,10 +98,14 @@ DEFAULT_SETTINGS = {
     "start_hidden": True,
     "clipboard_hotkey": "ctrl+alt+v",
     "cleanup_fillers": True,
-    "live_typing": False,
+    "live_typing": True,  # v5.4: ON by default (Bola asked)
     "edit_hotkey": "ctrl+alt+e",
     "ollama_url": "http://localhost:11434",
     "ollama_model": "",
+    "assistant_hotkey": "ctrl+alt+a",
+    "assistant_tts": False,       # speak the assistant answer aloud
+    "llm_cleanup": False,         # optional Qwen punctuation/cleanup pass
+    "settings_version": 54,
     "initial_prompt": "كلام باللهجة المصرية العامية زي ما بنتكلم في مصر، وممكن يكون فيه كلمات إنجليزي في النص. كلمات بتتقال كتير: BolaBoard، منظومة التمام، الموقف اليومي، مأمورية، مأمورية ثابتة، نبطشية، راحة، عارضة، سنوي، ملحق، تمام، AltStore، LiveContainer، واتوسي، آيفون، لابتوب.",
 }
 FALLBACKS = [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
@@ -145,6 +149,12 @@ def load_settings():
                 user = json.load(fh)
             if isinstance(user, dict):
                 settings.update(user)
+                # v5.4 migration: live typing becomes default ON once,
+                # even if an old settings.json said false. Bola can turn
+                # it off again in the window and it will stay off.
+                if int(user.get("settings_version", 0) or 0) < 54:
+                    settings["live_typing"] = True
+                    settings["settings_version"] = 54
         except Exception as exc:
             print("Warning: could not read settings.json ({}). Using defaults.".format(exc))
     return settings
@@ -939,7 +949,7 @@ class SimpleDictation:
             text = clean_fillers(text)
         return apply_corrections(text, load_corrections())
 
-    # -- live typing (optional, default OFF) -------------------------------
+    # -- live typing (default ON since v5.4) -------------------------------
     def _live_loop(self):
         """While recording, re-transcribe and type the stable prefix.
 
@@ -1056,6 +1066,86 @@ class SimpleDictation:
             return None, "Ollama ما ردش ({}) — اتأكد إنه شغال وجرّب تاني.".format(exc)
         return (out or None), ("" if out else "الموديل رجّع نص فاضي، جرّب تاني.")
 
+
+    # -- AI assistant by voice (Ctrl+Alt+A) + optional LLM cleanup -------
+    def _ollama_model_or_problem(self):
+        """(base, model, problem) — shared Ollama discovery."""
+        import urllib.request
+        base = str(self.settings.get("ollama_url", "http://localhost:11434")).rstrip("/")
+        try:
+            with urllib.request.urlopen(base + "/api/tags", timeout=3) as r:
+                tags = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return base, "", ("المساعد محتاج Ollama شغال على اللاب (مجاني ومحلي، من غير نت). "
+                              "نزّله من ollama.com وبعدين شغّل: ollama pull qwen2.5:7b "
+                              "وسيبه شغال، وجرّب تاني.")
+        models = [m.get("name", "") for m in tags.get("models", [])]
+        model = str(self.settings.get("ollama_model") or "")
+        if not model:
+            model = next((m for m in models if "qwen" in m.lower()),
+                         models[0] if models else "")
+        if not model:
+            return base, "", "Ollama شغال بس مفيش موديل. شغّل: ollama pull qwen2.5:7b وبعدين جرّب تاني."
+        return base, model, ""
+
+    def _ollama_generate(self, prompt, timeout=180):
+        import urllib.request
+        base, model, problem = self._ollama_model_or_problem()
+        if problem:
+            return None, problem
+        body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
+        req = urllib.request.Request(base + "/api/generate", data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                out = json.loads(r.read().decode("utf-8")).get("response", "").strip()
+        except Exception as exc:
+            return None, "Ollama ما ردش ({}) — اتأكد إنه شغال وجرّب تاني.".format(exc)
+        return (out or None), ("" if out else "الموديل رجّع نص فاضي، جرّب تاني.")
+
+    def assistant_toggle(self):
+        with self.lock:
+            state = self.state
+        if state == "recording" and self.mode == "assistant":
+            self.toggle()
+            return
+        if state != "idle":
+            return
+        self.mode = "assistant"
+        log("assistant: listening for question")
+        if UI is not None:
+            UI.set_status("🤖 اسأل سؤالك وبعدين دوس Ctrl+Alt+A تاني")
+        self.toggle()
+
+    def _speak(self, text):
+        """Optional TTS via Windows SAPI (no extra deps)."""
+        try:
+            import subprocess
+            safe = text.replace("'", " ")[:600]
+            ps = ("Add-Type -AssemblyName System.Speech; "
+                  "$v=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                  "$v.Speak('{}')").format(safe)
+            subprocess.Popen(["powershell", "-NoProfile", "-Command", ps],
+                             creationflags=0x08000000)
+        except Exception as exc:
+            log("tts failed: {}".format(exc))
+
+    def _llm_cleanup(self, text):
+        """Optional Qwen punctuation/cleanup pass (Handy/OpenWhispr style).
+        Conservative prompt, short timeout, any failure returns raw text —
+        dictation must never break or hang because of cleanup."""
+        if not self.settings.get("llm_cleanup") or len(text) < 15:
+            return text
+        prompt = ("صحّح علامات الترقيم والإملاء في النص المصري التالي وحافظ على "
+                  "الكلمات والمعنى واللهجة زي ما هي بالظبط، من غير ما تضيف أو "
+                  "تحذف معلومة. رد بالنص بس.\n\nالنص:\n" + text)
+        out, problem = self._ollama_generate(prompt, timeout=25)
+        if out and 0.5 * len(text) <= len(out) <= 1.6 * len(text) + 20:
+            log("llm cleanup applied")
+            return out
+        log("llm cleanup skipped: {}".format(problem or "length guard"))
+        return text
+
     # -- audio file transcription ------------------------------------------
     def transcribe_file(self, path):
         def work():
@@ -1161,6 +1251,37 @@ class SimpleDictation:
                 if self.live_typed:
                     self._reconcile_typed("")
                 return
+            if self.mode == "assistant":
+                question = self._maybe_clean(raw)
+                print("assistant question: {}".format(question), flush=True)
+                if UI is not None:
+                    UI.set_status("🤖 بيفكر…")
+                prompt = ("انت مساعد ذكي بيرد بالعربي المصري البسيط. جاوب على السؤال "
+                          "التالي إجابة واضحة ومختصرة على قد السؤال، من غير مقدمات "
+                          "طويلة.\n\nالسؤال: " + question)
+                answer, problem = self._ollama_generate(prompt)
+                if answer is None:
+                    print(problem, flush=True)
+                    beep(self.settings, "error")
+                    if UI is not None:
+                        UI.set_status(problem); UI.show_main()
+                    return
+                wait_modifiers_released()
+                self.typer.ensure_target_foreground()
+                time.sleep(0.15)
+                if pyperclip is not None:
+                    pyperclip.copy(answer); time.sleep(0.08)
+                    self.typer.send_ctrl_key(0x56)  # Ctrl+V at cursor
+                else:
+                    self.typer.type_text(answer)
+                log_history("🤖 " + answer[:500])
+                print("✓ assistant: {}".format(answer[:80]), flush=True)
+                if UI is not None:
+                    UI.set_status("🤖 " + answer[:120]); UI.refresh_soon()
+                if self.settings.get("assistant_tts"):
+                    self._speak(answer)
+                beep(self.settings, "done")
+                return
             if self.mode == "edit":
                 command = self._maybe_clean(raw)
                 print("edit command: {}".format(command), flush=True)
@@ -1187,7 +1308,7 @@ class SimpleDictation:
                 print("✓ edited: {}".format(result[:80]), flush=True)
                 beep(self.settings, "done")
                 return
-            raw = self._maybe_clean(raw)
+            raw = self._llm_cleanup(self._maybe_clean(raw))
             snippets = load_snippets()
             if raw.strip() in snippets:
                 raw = snippets[raw.strip()]
@@ -1343,7 +1464,7 @@ class ClipboardPage:
                        command=self._save_opts).pack(side="left", padx=4)
         opts2 = tk.Frame(self.root); opts2.pack(pady=2)
         self.var_clean = tk.BooleanVar(value=bool(settings.get("cleanup_fillers", True)))
-        self.var_live = tk.BooleanVar(value=bool(settings.get("live_typing", False)))
+        self.var_live = tk.BooleanVar(value=bool(settings.get("live_typing", True)))
         tk.Checkbutton(opts2, text="شيل التردد والتكرار (أأأ…)", variable=self.var_clean,
                        command=self._save_opts).pack(side="left", padx=4)
         tk.Checkbutton(opts2, text="كتابة حية وانت بتتكلم", variable=self.var_live,
@@ -1356,11 +1477,18 @@ class ClipboardPage:
                        value="accuracy", command=self._save_opts).pack(side="left", padx=4)
         tk.Radiobutton(opts3, text="سرعة ⚡", variable=self.var_mode,
                        value="speed", command=self._save_opts).pack(side="left", padx=4)
+        opts4 = tk.Frame(self.root); opts4.pack(pady=2)
+        self.var_llm = tk.BooleanVar(value=bool(settings.get("llm_cleanup", False)))
+        self.var_tts = tk.BooleanVar(value=bool(settings.get("assistant_tts", False)))
+        tk.Checkbutton(opts4, text="تنضيف وترقيم بـ Qwen (اختياري)", variable=self.var_llm,
+                       command=self._save_opts).pack(side="left", padx=4)
+        tk.Checkbutton(opts4, text="المساعد يرد بصوت", variable=self.var_tts,
+                       command=self._save_opts).pack(side="left", padx=4)
         tk.Button(opts3, text="تصحيحاتي ✏️", font=("Segoe UI", 10),
                   command=self._open_corrections).pack(side="left", padx=8)
         tk.Label(self.root, text="قفل النافذة أو تصغيرها بيخفيها جنب الساعة (مش في شريط المهام ولا Alt+Tab)، والبرنامج شغال",
                  font=("Segoe UI", 9)).pack()
-        tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة  •  Ctrl+Alt+E لتحرير النص المحدد بصوتك (لخص/ترجم/صحح)\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
+        tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة  •  Ctrl+Alt+E لتحرير النص المحدد (لخص/ترجم/صحح)  •  Ctrl+Alt+A اسأل المساعد Qwen\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
                  font=("Segoe UI", 10), justify="center").pack(pady=2)
         frame = tk.Frame(self.root); frame.pack(fill="both", expand=True, padx=10, pady=8)
         self.listbox = tk.Listbox(frame, font=("Segoe UI", 11), activestyle="dotbox")
@@ -1518,6 +1646,9 @@ class ClipboardPage:
         self.settings["cleanup_fillers"] = bool(self.var_clean.get())
         self.settings["live_typing"] = bool(self.var_live.get())
         self.settings["accuracy_mode"] = self.var_mode.get()
+        self.settings["llm_cleanup"] = bool(self.var_llm.get())
+        self.settings["assistant_tts"] = bool(self.var_tts.get())
+        self.settings["settings_version"] = 54
         save_settings(self.settings)
         set_autostart(self.settings["autostart"])
         log("options saved: beep={} autostart={} hold={} (hold applies next start)".format(
@@ -1564,7 +1695,7 @@ def main():
     hotkey_str = str(settings.get("hotkey", "ctrl+alt+d"))
     clip_hotkey = str(settings.get("clipboard_hotkey", "ctrl+alt+v"))
     smoke = "--smoke" in sys.argv
-    log("BolaBoard v5.3 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
+    log("BolaBoard v5.4 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
     try:
         UI = ClipboardPage(app, settings)
     except Exception as exc:
@@ -1577,6 +1708,7 @@ def main():
     if UI is not None:
         bindings[clip_hotkey] = UI.show
     bindings[str(settings.get("edit_hotkey", "ctrl+alt+e"))] = app.edit_toggle
+    bindings[str(settings.get("assistant_hotkey", "ctrl+alt+a"))] = app.assistant_toggle
     if bindings:
         start_hotkeys(bindings)
     if UI is not None:

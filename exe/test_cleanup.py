@@ -44,6 +44,10 @@ def test_all():
     check("تمام تمام ماشي", "تمام تمام ماشي")
     check("", "")
     check("أأأ", "")
+    # spoken self-correction: keep only the corrected part
+    check("هنروح بكرة لا استنى قصدي بعده", "بعده")
+    check("قصدي أقول إن الشغل خلص", "أقول إن الشغل خلص")
+    check("أنا قصدي واضح من الأول", "أنا قصدي واضح من الأول")
 
     # personal corrections: phrase-level, longest first, no partial words
     corr = {"منظومه التمام": "منظومة التمام", "بولا بورد": "BolaBoard",

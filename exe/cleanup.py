@@ -46,6 +46,12 @@ def _is_hesitation(token):
 def clean_fillers(text):
     if not text:
         return text
+    # 0) spoken self-correction (Wispr-style): «هنروح بكرة لا استنى قصدي
+    #    بعده» -> keep only what follows the correction marker. Only the
+    #    explicit markers قصدي / أقصد trigger this, nothing is guessed.
+    m = re.search(r"^(?:لا\s+)?(?:استنى\s+|استني\s+)?(?:قصدي|أقصد|اقصد)\s+(.+)$", text.strip()) or re.search(r"\sلا\s+(?:استنى\s+|استني\s+)?(?:قصدي|أقصد|اقصد)\s+(.+)$", text.strip())
+    if m and len(m.group(1).split()) >= 1:
+        text = m.group(1).strip()
     words = text.split()
     if len(words) <= 1:
         # lone «آه» / «لا» is an answer, keep it; lone «أأأ» is not
