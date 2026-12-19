@@ -1,0 +1,72 @@
+name: Build BolaBoard EXE v5
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v5*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "av>=12.3"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip install -r exe/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -c "import faster_whisper, ctranslate2, sounddevice, pynput, tkinter; print('imports ok')"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Build EXE (onedir, windowed)
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --onedir --windowed `
+            --name BolaBoard `
+            --collect-all faster_whisper `
+            --collect-all ctranslate2 `
+            --hidden-import pynput.keyboard._win32 `
+            --hidden-import pynput.mouse._win32 `
+            exe/main.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Get-ChildItem dist/BolaBoard -Recurse -Filter "ctranslate2.dll")) { Write-Error "ctranslate2 missing"; exit 1 }
+          if (-not (Test-Path dist/BolaBoard/BolaBoard.exe)) { Write-Error "exe missing"; exit 1 }
+          Write-Host "Bundle verified"
+      - name: Smoke test exe starts + hotkey registers
+        shell: pwsh
+        run: |
+          Copy-Item exe/settings.json dist/BolaBoard/settings.json
+          $env:BOLABOARD_SMOKE_SKIP_MODEL = "1"
+          $p = Start-Process -FilePath dist/BolaBoard/BolaBoard.exe -ArgumentList "--smoke" -PassThru -Wait
+          Write-Host "smoke exit code: $($p.ExitCode)"
+          if (Test-Path dist/BolaBoard/bolaboard.log) { Get-Content dist/BolaBoard/bolaboard.log }
+          if ($p.ExitCode -ne 0) { Write-Error "smoke failed"; exit 1 }
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item exe/settings.json dist/BolaBoard/settings.json -Force
+          Copy-Item exe/vocab.txt dist/BolaBoard/vocab.txt
+          Copy-Item exe/snippets.json dist/BolaBoard/snippets.json
+          Copy-Item exe/README.md dist/BolaBoard/README.md
+          Remove-Item dist/BolaBoard/bolaboard.log -ErrorAction SilentlyContinue
+          @'
+          @echo off
+          powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\BolaBoard.lnk'); $s.TargetPath='%~dp0BolaBoard.exe'; $s.WorkingDirectory='%~dp0'; $s.Save()"
+          echo Shortcut created on Desktop.
+          pause
+          '@ | Set-Content dist/BolaBoard/Create-Desktop-Shortcut.bat
+          Compress-Archive -Path dist/BolaBoard -DestinationPath BolaBoard-Windows.zip
+          Get-Item BolaBoard-Windows.zip | Select-Object Name, Length
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v5.0.0
+          name: BolaBoard for Windows v5.0.0
+          files: BolaBoard-Windows.zip
