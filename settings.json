@@ -1,0 +1,12 @@
+{
+  "model": "dev-ahmedhany/whisper-large-v3-arabic-ft-v3-ct2-int8",
+  "language": "ar",
+  "hotkey": "ctrl+alt+d",
+  "auto_punctuation": true,
+  "device": "auto",
+  "compute_type": "auto",
+  "beep": true,
+  "streaming": true,
+  "voice_commands": true,
+  "initial_prompt": "كلام باللهجة المصرية العامية، زي ما بنتكلم في مصر كل يوم."
+}

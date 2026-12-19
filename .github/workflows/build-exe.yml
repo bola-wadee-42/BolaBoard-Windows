@@ -1,0 +1,49 @@
+name: Build BolaDictation EXE
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: |
+          py -m pip install --upgrade pip
+          py -m pip install -r requirements.txt
+          py -m pip install pyinstaller
+      - name: Build EXE (onedir)
+        run: >
+          py -m PyInstaller --noconfirm --onedir --console
+          --name BolaDictation
+          --collect-all faster_whisper
+          --collect-all ctranslate2
+          --collect-all nvidia
+          --collect-all pystray
+          --hidden-import pynput.keyboard._win32
+          --hidden-import pynput.mouse._win32
+          main.py
+      - name: Add settings + shortcut helper
+        shell: pwsh
+        run: |
+          Copy-Item settings.json dist/BolaDictation/settings.json
+          Copy-Item README.md dist/BolaDictation/README.md -ErrorAction SilentlyContinue
+          @'
+          @echo off
+          powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\BolaDictation.lnk'); $s.TargetPath='%~dp0BolaDictation.exe'; $s.WorkingDirectory='%~dp0'; $s.Save()"
+          echo Shortcut created on Desktop.
+          pause
+          '@ | Set-Content dist/BolaDictation/Create-Desktop-Shortcut.bat
+          Compress-Archive -Path dist/BolaDictation -DestinationPath BolaDictation-Windows.zip
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.0
+          name: BolaDictation v2.0.0
+          files: BolaDictation-Windows.zip
