@@ -1,4 +1,6 @@
-# Windows Dictation — إملاء صوتي مجاني على الويندوز
+# BolaBoard للويندوز — Windows Dictation
+
+![BolaBoard](bolaboard.png) — إملاء صوتي مجاني على الويندوز
 
 A free, fully local dictation tool. Press a shortcut anywhere in Windows,
 speak (Egyptian Arabic by default), press it again — and your words are
