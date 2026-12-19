@@ -16,19 +16,19 @@ jobs:
       - name: Install dependencies
         shell: pwsh
         run: |
-          py -m pip install --upgrade pip
-          py -m pip install "av>=12.3" 
+          python -m pip install --upgrade pip
+          python -m pip install "av>=12.3" 
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          py -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          py -m pip install pyinstaller
+          python -m pip install pyinstaller
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          py -c "import faster_whisper, ctranslate2, sounddevice, pynput, pystray; print('imports ok')"
+          python -c "import faster_whisper, ctranslate2, sounddevice, pynput, pystray; print('imports ok')"
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Build EXE (onedir)
         shell: pwsh
         run: |
-          py -m PyInstaller --noconfirm --onedir --console `
+          python -m PyInstaller --noconfirm --onedir --console `
             --name BolaDictation `
             --collect-all faster_whisper `
             --collect-all ctranslate2 `
