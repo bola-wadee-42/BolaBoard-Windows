@@ -105,6 +105,10 @@ DEFAULT_SETTINGS = {
     "streaming": True,           # live text while speaking
     "voice_commands": True,
     "initial_prompt": "كلام باللهجة المصرية العامية، زي ما بنتكلم في مصر كل يوم.",
+    "hold_to_talk": False,       # True: hold Ctrl+Alt+D while speaking
+    "visual_indicator": True,    # small floating dot: red=recording
+    "clipboard_history": True,   # Ctrl+Alt+V opens history picker
+    "autostart": False,
 }
 FALLBACKS = [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
 SAMPLE_RATE = 16000
@@ -140,6 +144,33 @@ def load_settings():
         except Exception as exc:
             print("Warning: could not read settings.json ({}). Using defaults.".format(exc))
     return settings
+
+
+def load_vocab():
+    """Personal words from vocab.txt (one per line) bias recognition."""
+    try:
+        p = APP_DIR / "vocab.txt"
+        if p.exists():
+            words = [w.strip() for w in p.read_text(encoding="utf-8").splitlines()
+                     if w.strip() and not w.startswith("#")]
+            return words[:100]
+    except Exception:
+        pass
+    return []
+
+
+def load_snippets():
+    """snippets.json: {"trigger phrase": "full text"} — say the trigger,
+    the full text is typed instead."""
+    try:
+        p = APP_DIR / "snippets.json"
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k).strip(): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +480,7 @@ class DictationApp:
         self.typed = ""            # what is currently on screen from this session
         self.history = []          # inserted sentences, for delete commands
         self.stop_stream = threading.Event()
+        self.indicator = Indicator(settings.get("visual_indicator", True))
 
     # -- model --------------------------------------------------------------
     @staticmethod
@@ -530,6 +562,13 @@ class DictationApp:
         return audio
 
     # -- transcription ----------------------------------------------------------
+    def _prompt(self):
+        base = self.settings.get("initial_prompt") or ""
+        vocab = load_vocab()
+        if vocab:
+            base = (base + " كلمات مهمة: " + "، ".join(vocab)).strip()
+        return base or None
+
     def transcribe(self, audio, final=False):
         language = self.settings.get("language", "ar")
         if isinstance(language, str) and language.lower() == "auto":
@@ -541,7 +580,7 @@ class DictationApp:
             vad_filter=final,
             temperature=0,
             condition_on_previous_text=False,
-            initial_prompt=self.settings.get("initial_prompt") or None,
+            initial_prompt=self._prompt(),
             no_speech_threshold=0.6,
         )
         return "".join(s.text for s in segments).strip()
@@ -619,6 +658,7 @@ class DictationApp:
                 return
             wait_modifiers_released()
             if self.start_recording():
+                self.indicator.set("#e53935")
                 print("● recording… speak now, text appears live. "
                       "Press the shortcut again to finish.")
                 beep(self.settings, "start")
@@ -644,12 +684,16 @@ class DictationApp:
             if not raw:
                 print("Nothing was recognized. Try again, closer to the mic.")
                 return
+            snippets = load_snippets()
+            if raw.strip() in snippets:
+                raw = snippets[raw.strip()]
             rendered = self._render(raw, final=True)
             self._apply_rendered(rendered)
             final_text = rendered.lstrip("\x08")
             if final_text.strip():
                 self.history.append(final_text)
                 log_history(final_text)
+            self.indicator.set("#888888")
             beep(self.settings, "done")
             print("✓ done: {}".format(final_text or "(command executed)"))
         except Exception as exc:
@@ -698,6 +742,177 @@ def start_tray(app, settings):
         pass
 
 
+
+# ---------------------------------------------------------------------------
+# Roadmap extras: visual indicator, clipboard history, autostart
+# ---------------------------------------------------------------------------
+class Indicator:
+    """Small always-on-top dot: grey=ready, red=recording, amber=working."""
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.root = None
+        self.canvas = None
+        if enabled:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            import tkinter as tk
+            self.root = tk.Tk()
+            self.root.overrideredirect(True)
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-alpha", 0.9)
+            w = self.root.winfo_screenwidth()
+            self.root.geometry("26x26+{}+{}".format(w - 46, 20))
+            self.canvas = tk.Canvas(self.root, width=26, height=26,
+                                    highlightthickness=0, bg="#222222")
+            self.canvas.pack()
+            self._dot = self.canvas.create_oval(5, 5, 21, 21, fill="#888888")
+            self.root.mainloop()
+        except Exception:
+            self.root = None
+
+    def set(self, color):
+        if self.root is not None and self.canvas is not None:
+            try:
+                self.root.after(0, lambda: self.canvas.itemconfig(self._dot, fill=color))
+            except Exception:
+                pass
+
+
+class ClipboardHistory:
+    """Watches the clipboard, keeps last 50 texts, pinned ones persist.
+    Ctrl+Alt+V opens a picker; click an item to type it."""
+    def __init__(self, app):
+        self.app = app
+        self.items = []
+        self.pinned = []
+        self._load_pinned()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _pinned_path(self):
+        return APP_DIR / "pinned_clipboard.json"
+
+    def _load_pinned(self):
+        try:
+            if self._pinned_path().exists():
+                self.pinned = json.loads(self._pinned_path().read_text(encoding="utf-8"))
+        except Exception:
+            self.pinned = []
+
+    def _save_pinned(self):
+        try:
+            self._pinned_path().write_text(json.dumps(self.pinned, ensure_ascii=False),
+                                           encoding="utf-8")
+        except Exception:
+            pass
+
+    def _watch(self):
+        last = None
+        while True:
+            time.sleep(0.8)
+            if pyperclip is None:
+                return
+            try:
+                cur = pyperclip.paste()
+            except Exception:
+                continue
+            if cur and cur != last:
+                last = cur
+                if cur in self.items:
+                    self.items.remove(cur)
+                self.items.insert(0, cur)
+                self.items = self.items[:50]
+
+    def show_picker(self):
+        threading.Thread(target=self._picker, daemon=True).start()
+
+    def _picker(self):
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+            root.title("الحافظة — دوس على أي عنصر عشان يتلصق")
+            root.attributes("-topmost", True)
+            root.geometry("520x480")
+            entries = [("📌 " + p, p, True) for p in self.pinned] + \
+                      [(t, t, False) for t in self.items if t not in self.pinned]
+            if not entries:
+                tk.Label(root, text="الحافظة فاضية لسه").pack(pady=20)
+            for label, text, is_pinned in entries[:40]:
+                row = tk.Frame(root); row.pack(fill="x")
+                btn = tk.Button(row, text=label[:70].replace("\n", " "),
+                                anchor="w", relief="flat",
+                                command=lambda t=text, r=root: (r.destroy(),
+                                                                 self.app.typer.type_text(t)))
+                btn.pack(side="left", fill="x", expand=True)
+                pin = tk.Button(row, text="📌" if not is_pinned else "✖", width=3,
+                                command=lambda t=text, p=is_pinned, r=root:
+                                (self._toggle_pin(t, p), r.destroy(), self.show_picker()))
+                pin.pack(side="right")
+            root.mainloop()
+        except Exception as exc:
+            print("Clipboard picker failed: {}".format(exc))
+
+    def _toggle_pin(self, text, is_pinned):
+        if is_pinned:
+            self.pinned = [p for p in self.pinned if p != text]
+        elif text not in self.pinned:
+            self.pinned.insert(0, text)
+        self._save_pinned()
+
+
+def set_autostart(enabled):
+    """Windows Run-key autostart (current user only)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Run",
+                             0, winreg.KEY_SET_VALUE)
+        if enabled:
+            target = sys.executable if getattr(sys, "frozen", False) else \
+                '"{}" "{}"'.format(sys.executable, Path(__file__).resolve())
+            winreg.SetValueEx(key, "BolaDictation", 0, winreg.REG_SZ,
+                              '"{}"'.format(target) if getattr(sys, "frozen", False) else target)
+        else:
+            try:
+                winreg.DeleteValue(key, "BolaDictation")
+            except FileNotFoundError:
+                pass
+        winreg.CloseKey(key)
+    except Exception as exc:
+        print("Autostart change failed: {}".format(exc))
+
+
+def hold_to_talk_listener(app, hotkey_str):
+    """Hold Ctrl+Alt+D to record, release to finish (settings opt-in)."""
+    keys_down = set()
+    combo = {k.strip() for k in hotkey_str.lower().split("+")}
+
+    def name(key):
+        try:
+            return key.char.lower()
+        except Exception:
+            n = str(key).replace("Key.", "")
+            return {"ctrl_l": "ctrl", "ctrl_r": "ctrl",
+                    "alt_l": "alt", "alt_r": "alt"}.get(n, n)
+
+    def on_press(key):
+        keys_down.add(name(key))
+        if combo <= keys_down and app.state == "idle":
+            app.toggle()
+
+    def on_release(key):
+        if name(key) in combo and app.state == "recording":
+            app.toggle()
+        keys_down.discard(name(key))
+
+    listener = pynput_keyboard.Listener(on_press=on_press, on_release=on_release)
+    listener.start()
+    return listener
+
+
 def main():
     settings = load_settings()
     app = DictationApp(settings)
@@ -714,7 +929,19 @@ def main():
     print("=" * 60)
     app.load_model()
     start_tray(app, settings)
-    hotkeys = pynput_keyboard.GlobalHotKeys({to_pynput_hotkey(hotkey_str): app.toggle})
+    if settings.get("autostart"):
+        set_autostart(True)
+    bindings = {}
+    if not settings.get("hold_to_talk"):
+        bindings[to_pynput_hotkey(hotkey_str)] = app.toggle
+    else:
+        hold_to_talk_listener(app, hotkey_str)
+        print("Hold-to-talk ON: hold {} while speaking.".format(hotkey_str.upper()))
+    if settings.get("clipboard_history", True) and pyperclip is not None:
+        history = ClipboardHistory(app)
+        bindings["<ctrl>+<alt>+v"] = history.show_picker
+        print("Clipboard history: Ctrl+Alt+V")
+    hotkeys = pynput_keyboard.GlobalHotKeys(bindings)
     hotkeys.start()
     print("Ready. Waiting for the shortcut…")
     try:

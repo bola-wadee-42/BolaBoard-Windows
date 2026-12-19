@@ -44,6 +44,8 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item settings.json dist/BolaDictation/settings.json
+          Copy-Item vocab.txt dist/BolaDictation/vocab.txt
+          Copy-Item snippets.json dist/BolaDictation/snippets.json
           Copy-Item README.md dist/BolaDictation/README.md -ErrorAction SilentlyContinue
           @'
           @echo off
