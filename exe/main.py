@@ -93,19 +93,11 @@ DEFAULT_SETTINGS = {
     "voice_commands": True,
     "beam_size": 2,
     "accuracy_mode": "accuracy",  # "accuracy" (دقة) or "speed" (سرعة)
-    "hold_to_talk": False,
     "autostart": False,
     "start_hidden": True,
     "clipboard_hotkey": "ctrl+alt+v",
     "cleanup_fillers": True,
-    "live_typing": False,  # opt-in: ON was heavy/noisy on Bola laptop
-    "edit_hotkey": "ctrl+alt+e",
-    "ollama_url": "http://localhost:11434",
-    "ollama_model": "",
-    "assistant_hotkey": "ctrl+alt+a",
-    "assistant_tts": False,       # speak the assistant answer aloud
-    "llm_cleanup": False,         # optional Qwen punctuation/cleanup pass
-    "settings_version": 541,
+    "settings_version": 550,
     "initial_prompt": "كلام باللهجة المصرية العامية زي ما بنتكلم في مصر، وممكن يكون فيه كلمات إنجليزي في النص. كلمات بتتقال كتير: BolaBoard، منظومة التمام، الموقف اليومي، مأمورية، مأمورية ثابتة، نبطشية، راحة، عارضة، سنوي، ملحق، تمام، AltStore، LiveContainer، واتوسي، آيفون، لابتوب.",
 }
 FALLBACKS = [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
@@ -149,15 +141,15 @@ def load_settings():
                 user = json.load(fh)
             if isinstance(user, dict):
                 settings.update(user)
-                # v5.4 migration: live typing becomes default ON once,
-                # even if an old settings.json said false. Bola can turn
-                # it off again in the window and it will stay off.
-                if int(user.get("settings_version", 0) or 0) < 541:
-                    # v5.4.1: live typing forced ON in 5.4 was slow,
-                    # rewrote visible text and spun the fan. Back to OFF;
-                    # improved append-only version is opt-in in settings.
-                    settings["live_typing"] = False
-                    settings["settings_version"] = 541
+                # v5.5: sentence-lock dictation is THE behaviour (no
+                # live-typing toggle); hold-to-talk and all Qwen/Ollama
+                # options removed from UI at Bola's request. Strip the
+                # old keys so nothing dormant can switch itself back on.
+                for k in ("hold_to_talk", "live_typing", "edit_hotkey",
+                          "assistant_hotkey", "assistant_tts",
+                          "llm_cleanup", "ollama_url", "ollama_model"):
+                    settings.pop(k, None)
+                settings["settings_version"] = 550
         except Exception as exc:
             print("Warning: could not read settings.json ({}). Using defaults.".format(exc))
     return settings
@@ -845,6 +837,47 @@ def start_hotkeys(bindings):
 # ---------------------------------------------------------------------------
 # Simple app: record -> stop -> transcribe once -> insert. No streaming.
 # ---------------------------------------------------------------------------
+
+def find_sentence_cut(audio, sample_rate=SAMPLE_RATE, silence_s=0.7,
+                      min_speech_s=0.6, max_chunk_s=20.0):
+    """Return sample index where a completed sentence ends, or None.
+
+    Bola's sentence-lock design: a sentence is finished when he pauses.
+    We cut ONLY at that pause, transcribe just that chunk once, type it,
+    and never touch it again. Detection is plain energy VAD on 30 ms
+    frames with an adaptive threshold (quiet room / loud mic both work).
+    A hard cap cuts very long unbroken speech at its quietest recent
+    point so delay can never grow with recording length.
+    """
+    if audio is None or len(audio) < sample_rate // 2:
+        return None
+    frame = max(1, int(sample_rate * 0.03))
+    n = len(audio) // frame
+    if n < 10:
+        return None
+    frames = audio[:n * frame].reshape(n, frame)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    peak = float(np.percentile(rms, 90)) if n else 0.0
+    if peak < 0.004:
+        return None  # nothing but silence so far
+    threshold = max(0.006, 0.18 * peak)
+    speech = rms > threshold
+    if not speech.any():
+        return None
+    last_speech = int(np.max(np.nonzero(speech)[0]))
+    speech_frames = int(speech[:last_speech + 1].sum())
+    trailing_silence_s = (n - 1 - last_speech) * 0.03
+    if speech_frames * 0.03 >= min_speech_s and trailing_silence_s >= silence_s:
+        cut = min(len(audio), (last_speech + 1) * frame + int(sample_rate * 0.25))
+        return cut
+    if len(audio) >= max_chunk_s * sample_rate:
+        # Unbroken speech too long: cut at quietest frame in last 5 s.
+        lo = max(0, n - int(5 / 0.03))
+        quiet = lo + int(np.argmin(rms[lo:n]))
+        return max(frame, quiet * frame)
+    return None
+
+
 class SimpleDictation:
     def __init__(self, settings):
         self.settings = settings
@@ -855,11 +888,14 @@ class SimpleDictation:
         self.stream = None
         self.typer = Typer()
         self.history = []
-        self.mode = "dictation"      # or "edit" (selected-text command)
+        self.mode = "dictation"
         self.selected_text = ""
-        self.live_typed = ""         # text already typed live this session
-        self._live_stop = threading.Event()
-        self._live_thread = None
+        # sentence-lock session state
+        self._pending = None         # un-transcribed audio (np array)
+        self._frames_seen = 0
+        self._locked_count = 0       # sentences typed+locked this session
+        self._sentence_stop = threading.Event()
+        self._sentence_thread = None
 
     @staticmethod
     def _cuda_available():
@@ -952,233 +988,70 @@ class SimpleDictation:
             text = clean_fillers(text)
         return apply_corrections(text, load_corrections())
 
-    # -- live typing (opt-in, append-only since v5.4.1) -------------------------------
-    def _live_loop(self):
-        """Append-only live typing, gentle on the GPU.
+    # -- sentence-lock dictation (v5.5, Bola's design) --------------------
+    def _drain_new_frames(self):
+        """Append newly recorded blocks to the pending (unlocked) audio."""
+        blocks = list(self.frames)
+        if len(blocks) > self._frames_seen:
+            new = np.concatenate(blocks[self._frames_seen:], axis=0).flatten().astype(np.float32)
+            self._frames_seen = len(blocks)
+            self._pending = new if self._pending is None or len(self._pending) == 0 \
+                else np.concatenate([self._pending, new])
+        return self._pending
 
-        Bola's trial of the old version: it typed, deleted, rewrote and
-        spun the laptop fan. Causes: re-transcribing the whole growing
-        recording every 1.4 s (quadratic GPU load) and diffing visible
-        text. Now: 3 s chunks, beam=1, adaptive backoff if a partial is
-        slow, partials stop on long recordings, and visible text is
-        NEVER deleted or rewritten while speaking — we only append
-        stable words that extend exactly what is already on screen.
-        If a partial disagrees with what was typed, we simply wait;
-        the final pass on stop appends the rest (or, only then,
-        corrects the tail once).
-        """
-        interval = 3.0
-        last_len = 0
-        while not self._live_stop.wait(interval):
+    def _type_sentence(self, raw):
+        """Type ONE finished sentence and lock it. Never edited later;
+        the only deletion possible is Bola's own explicit voice command
+        (امسح الجملة الأخيرة / آخر كلمة)."""
+        raw = self._maybe_clean(raw)
+        if not raw.strip():
+            return
+        snippets = load_snippets()
+        if raw.strip() in snippets:
+            raw = snippets[raw.strip()]
+        ops = parse_commands(raw) if self.settings.get("voice_commands", True) else [("text", raw)]
+        rendered, self.history = render_ops(ops, list(self.history))
+        backspaces = len(rendered) - len(rendered.lstrip("\x08"))
+        body = rendered[backspaces:]
+        body = post_process(body, self.settings.get("auto_punctuation", True)) if body.strip() else body
+        wait_modifiers_released(timeout=0.5)
+        if backspaces:
+            self.typer.backspace(backspaces)
+        if body:
+            text = body if body[0] in ".،؟!ء\n" else " " + body
+            self.typer.type_text(text)
+            self.history.append(body)
+            log_history(body)
+            self._locked_count += 1
+            log("sentence locked #{}: {}".format(self._locked_count, body[:80]))
+
+    def _sentence_loop(self):
+        """While recording: whenever Bola pauses, cut that sentence,
+        transcribe ONLY it, type it, lock it. Cost per sentence is
+        constant no matter how long he keeps talking — no re-hearing
+        the whole recording, no rewriting, light on the GPU."""
+        while not self._sentence_stop.wait(0.25):
             try:
-                if self.state != "recording" or not self.frames:
+                if self.state != "recording":
                     continue
-                audio = np.concatenate(list(self.frames), axis=0).flatten().astype(np.float32)
-                # need >=2 s of NEW speech since last partial, cap length
-                if len(audio) - last_len < 2 * SAMPLE_RATE:
+                pending = self._drain_new_frames()
+                if pending is None or len(pending) == 0:
                     continue
-                if len(audio) > 60 * SAMPLE_RATE:
-                    continue  # long dictation: final pass only, no fan
-                last_len = len(audio)
+                cut = find_sentence_cut(pending)
+                if cut is None:
+                    # Long pure silence: drop it so pending never grows.
+                    if len(pending) > 4 * SAMPLE_RATE:
+                        self._pending = pending[-SAMPLE_RATE // 2:]
+                    continue
+                chunk, self._pending = pending[:cut], pending[cut:]
                 t0 = time.time()
-                raw = self._maybe_clean(self._transcribe_audio(audio, beam=1))
-                took = time.time() - t0
-                if took > 2.0:
-                    interval = min(interval * 1.5, 8.0)  # GPU busy: back off
-                    log("live partial slow ({:.1f}s), interval -> {:.1f}s".format(took, interval))
-                words = raw.split()
-                if len(words) <= 4:
-                    continue
-                stable_words = words[:-4]  # hold last 4 until they settle
-                typed_words = self.live_typed.split()
-                # append-only: stable must extend exactly what is shown
-                if stable_words[:len(typed_words)] != typed_words:
-                    continue
-                new_words = stable_words[len(typed_words):]
-                if not new_words:
-                    continue
-                chunk = " " + " ".join(new_words)
-                wait_modifiers_released(timeout=0.5)
-                self.typer.type_text(chunk)
-                self.live_typed += chunk
+                raw = self._transcribe_audio(chunk)
+                log("sentence chunk {:.1f}s transcribed in {:.1f}s".format(
+                    len(chunk) / SAMPLE_RATE, time.time() - t0))
+                self._type_sentence(raw)
             except Exception as exc:
-                log("live typing hiccup (continuing): {}".format(exc))
+                log("sentence-lock hiccup (continuing): {}".format(exc))
 
-    def _reconcile_typed(self, desired):
-        """FINAL pass only: make the target show `desired`."""
-        cur = self.live_typed
-        if desired == cur:
-            return
-        i = 0
-        while i < min(len(cur), len(desired)) and cur[i] == desired[i]:
-            i += 1
-        if len(cur) > i:
-            self.typer.backspace(len(cur) - i)
-        if len(desired) > i:
-            wait_modifiers_released(timeout=0.5)
-            self.typer.type_text(desired[i:])
-        self.live_typed = desired
-
-    # -- selected-text editing via local Ollama/Qwen -----------------------
-    def edit_toggle(self):
-        with self.lock:
-            state = self.state
-        if state == "recording" and self.mode == "edit":
-            self.toggle()  # stop -> _finish handles edit mode
-            return
-        if state != "idle":
-            return
-        # Capture selection BEFORE recording: focus target, Ctrl+C, read.
-        self.typer.capture_target()
-        self.typer.ensure_target_foreground()
-        wait_modifiers_released()
-        old_clip = None
-        try:
-            old_clip = pyperclip.paste() if pyperclip else None
-        except Exception:
-            pass
-        self.typer.send_ctrl_key(0x43)  # Ctrl+C
-        time.sleep(0.25)
-        selected = ""
-        try:
-            selected = (pyperclip.paste() if pyperclip else "") or ""
-        except Exception:
-            pass
-        if not selected.strip() or selected == old_clip:
-            beep(self.settings, "error")
-            log("edit: no text selected")
-            if UI is not None:
-                UI.set_status("حدد نص الأول وبعدين دوس Ctrl+Alt+E وقول الأمر")
-                UI.show_main()
-            return
-        self.selected_text = selected
-        self.mode = "edit"
-        log("edit: captured {} chars, listening for command".format(len(selected)))
-        self.toggle()
-
-    def _ollama_transform(self, command, text):
-        """Returns transformed text, or None with a clear Arabic reason."""
-        import urllib.request
-        base = str(self.settings.get("ollama_url", "http://localhost:11434")).rstrip("/")
-        try:
-            with urllib.request.urlopen(base + "/api/tags", timeout=3) as r:
-                tags = json.loads(r.read().decode("utf-8"))
-        except Exception:
-            return None, ("تحرير النص محتاج Ollama شغال على اللاب (مجاني ومحلي). "
-                          "نزّله من ollama.com وبعدين شغّل: ollama pull qwen2.5:7b "
-                          "وسيبه شغال، وجرّب تاني.")
-        models = [m.get("name", "") for m in tags.get("models", [])]
-        model = str(self.settings.get("ollama_model") or "")
-        if not model:
-            model = next((m for m in models if "qwen" in m.lower()),
-                         models[0] if models else "")
-        if not model:
-            return None, ("Ollama شغال بس مفيش موديل. شغّل: ollama pull qwen2.5:7b "
-                          "وبعدين جرّب تاني.")
-        cmd = command.strip()
-        if any(k in cmd for k in ("ترجم", "translate")):
-            task = "ترجم النص التالي للإنجليزية" if "انجليزي" in cmd or "إنجليزي" in cmd \
-                else "ترجم النص التالي للعربية"
-        elif any(k in cmd for k in ("لخص", "اختصر", "ملخص")):
-            task = "لخّص النص التالي باختصار مع الحفاظ على المعنى"
-        elif any(k in cmd for k in ("صحح", "تصحيح", "املاء", "إملاء")):
-            task = "صحّح الأخطاء الإملائية والنحوية في النص التالي من غير ما تغيّر المعنى أو اللهجة"
-        elif any(k in cmd for k in ("رسمي", "مهذب")):
-            task = "أعد صياغة النص التالي بصيغة رسمية مهذبة"
-        else:
-            task = "نفّذ الأمر التالي على النص: " + cmd
-        prompt = (task + ". رد بالنص الناتج بس، من غير أي شرح أو مقدمة.\n\nالنص:\n" + text)
-        body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
-        req = urllib.request.Request(base + "/api/generate", data=body,
-                                     headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=180) as r:
-                out = json.loads(r.read().decode("utf-8")).get("response", "").strip()
-        except Exception as exc:
-            return None, "Ollama ما ردش ({}) — اتأكد إنه شغال وجرّب تاني.".format(exc)
-        return (out or None), ("" if out else "الموديل رجّع نص فاضي، جرّب تاني.")
-
-
-    # -- AI assistant by voice (Ctrl+Alt+A) + optional LLM cleanup -------
-    def _ollama_model_or_problem(self):
-        """(base, model, problem) — shared Ollama discovery."""
-        import urllib.request
-        base = str(self.settings.get("ollama_url", "http://localhost:11434")).rstrip("/")
-        try:
-            with urllib.request.urlopen(base + "/api/tags", timeout=3) as r:
-                tags = json.loads(r.read().decode("utf-8"))
-        except Exception:
-            return base, "", ("المساعد محتاج Ollama شغال على اللاب (مجاني ومحلي، من غير نت). "
-                              "نزّله من ollama.com وبعدين شغّل: ollama pull qwen2.5:7b "
-                              "وسيبه شغال، وجرّب تاني.")
-        models = [m.get("name", "") for m in tags.get("models", [])]
-        model = str(self.settings.get("ollama_model") or "")
-        if not model:
-            model = next((m for m in models if "qwen" in m.lower()),
-                         models[0] if models else "")
-        if not model:
-            return base, "", "Ollama شغال بس مفيش موديل. شغّل: ollama pull qwen2.5:7b وبعدين جرّب تاني."
-        return base, model, ""
-
-    def _ollama_generate(self, prompt, timeout=180):
-        import urllib.request
-        base, model, problem = self._ollama_model_or_problem()
-        if problem:
-            return None, problem
-        body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
-        req = urllib.request.Request(base + "/api/generate", data=body,
-                                     headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                out = json.loads(r.read().decode("utf-8")).get("response", "").strip()
-        except Exception as exc:
-            return None, "Ollama ما ردش ({}) — اتأكد إنه شغال وجرّب تاني.".format(exc)
-        return (out or None), ("" if out else "الموديل رجّع نص فاضي، جرّب تاني.")
-
-    def assistant_toggle(self):
-        with self.lock:
-            state = self.state
-        if state == "recording" and self.mode == "assistant":
-            self.toggle()
-            return
-        if state != "idle":
-            return
-        self.mode = "assistant"
-        log("assistant: listening for question")
-        if UI is not None:
-            UI.set_status("🤖 اسأل سؤالك وبعدين دوس Ctrl+Alt+A تاني")
-        self.toggle()
-
-    def _speak(self, text):
-        """Optional TTS via Windows SAPI (no extra deps)."""
-        try:
-            import subprocess
-            safe = text.replace("'", " ")[:600]
-            ps = ("Add-Type -AssemblyName System.Speech; "
-                  "$v=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                  "$v.Speak('{}')").format(safe)
-            subprocess.Popen(["powershell", "-NoProfile", "-Command", ps],
-                             creationflags=0x08000000)
-        except Exception as exc:
-            log("tts failed: {}".format(exc))
-
-    def _llm_cleanup(self, text):
-        """Optional Qwen punctuation/cleanup pass (Handy/OpenWhispr style).
-        Conservative prompt, short timeout, any failure returns raw text —
-        dictation must never break or hang because of cleanup."""
-        if not self.settings.get("llm_cleanup") or len(text) < 15:
-            return text
-        prompt = ("صحّح علامات الترقيم والإملاء في النص المصري التالي وحافظ على "
-                  "الكلمات والمعنى واللهجة زي ما هي بالظبط، من غير ما تضيف أو "
-                  "تحذف معلومة. رد بالنص بس.\n\nالنص:\n" + text)
-        out, problem = self._ollama_generate(prompt, timeout=25)
-        if out and 0.5 * len(text) <= len(out) <= 1.6 * len(text) + 20:
-            log("llm cleanup applied")
-            return out
-        log("llm cleanup skipped: {}".format(problem or "length guard"))
-        return text
-
-    # -- audio file transcription ------------------------------------------
     def transcribe_file(self, path):
         def work():
             try:
@@ -1236,6 +1109,9 @@ class SimpleDictation:
                 return
             wait_modifiers_released()
             self.frames = []
+            self._pending = None
+            self._frames_seen = 0
+            self._locked_count = 0
             try:
                 self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
                                              dtype="float32", callback=self._cb)
@@ -1245,131 +1121,41 @@ class SimpleDictation:
                 beep(self.settings, "error")
                 with self.lock: self.state = "idle"
                 return
-            self.live_typed = ""
-            if self.mode == "dictation" and self.settings.get("live_typing"):
-                self._live_stop.clear()
-                self._live_thread = threading.Thread(target=self._live_loop, daemon=True)
-                self._live_thread.start()
-                print("● recording (live typing ON)…", flush=True)
-            else:
-                print("● recording… speak, then press Ctrl+Alt+D again", flush=True)
+            self._sentence_stop.clear()
+            self._sentence_thread = threading.Thread(target=self._sentence_loop, daemon=True)
+            self._sentence_thread.start()
+            print("● recording (sentence-lock)… each sentence types when you pause", flush=True)
         else:
             beep(self.settings, "stop")
-            audio = None
             if self.stream is not None:
                 try:
                     self.stream.stop(); self.stream.close()
                 except Exception:
                     pass
                 self.stream = None
-            if self.frames:
-                audio = np.concatenate(list(self.frames), axis=0).flatten().astype(np.float32)
-            self.frames = []
-            self._live_stop.set()
-            if self._live_thread is not None:
-                self._live_thread.join(timeout=20)
-                self._live_thread = None
-            threading.Thread(target=self._finish, args=(audio,), daemon=True).start()
+            threading.Thread(target=self._finish, daemon=True).start()
 
-    def _finish(self, audio):
+    def _finish(self):
+        """Stop pressed: let the sentence worker finish its current
+        sentence, then flush whatever tail remains as the last sentence.
+        Locked sentences are never re-transcribed or edited."""
         try:
-            if audio is None or len(audio) < SAMPLE_RATE // 4:
-                print("Nothing recorded — too short.", flush=True)
-                return
-            print("… transcribing …", flush=True)
-            raw = self._transcribe_audio(audio)
-            if not raw:
+            self._sentence_stop.set()
+            if self._sentence_thread is not None:
+                self._sentence_thread.join(timeout=30)
+                self._sentence_thread = None
+            pending = self._drain_new_frames()
+            self.frames = []
+            self._pending = None
+            if pending is not None and len(pending) >= SAMPLE_RATE // 4:
+                print("… transcribing last sentence …", flush=True)
+                raw = self._transcribe_audio(pending)
+                if raw:
+                    self._type_sentence(raw)
+            if self._locked_count == 0:
                 print("Nothing was recognized. Try again, closer to the mic.", flush=True)
-                if self.live_typed:
-                    self._reconcile_typed("")
-                return
-            if self.mode == "assistant":
-                question = self._maybe_clean(raw)
-                print("assistant question: {}".format(question), flush=True)
-                if UI is not None:
-                    UI.set_status("🤖 بيفكر…")
-                prompt = ("انت مساعد ذكي بيرد بالعربي المصري البسيط. جاوب على السؤال "
-                          "التالي إجابة واضحة ومختصرة على قد السؤال، من غير مقدمات "
-                          "طويلة.\n\nالسؤال: " + question)
-                answer, problem = self._ollama_generate(prompt)
-                if answer is None:
-                    print(problem, flush=True)
-                    beep(self.settings, "error")
-                    if UI is not None:
-                        UI.set_status(problem); UI.show_main()
-                    return
-                wait_modifiers_released()
-                self.typer.ensure_target_foreground()
-                time.sleep(0.15)
-                if pyperclip is not None:
-                    pyperclip.copy(answer); time.sleep(0.08)
-                    self.typer.send_ctrl_key(0x56)  # Ctrl+V at cursor
-                else:
-                    self.typer.type_text(answer)
-                log_history("🤖 " + answer[:500])
-                print("✓ assistant: {}".format(answer[:80]), flush=True)
-                if UI is not None:
-                    UI.set_status("🤖 " + answer[:120]); UI.refresh_soon()
-                if self.settings.get("assistant_tts"):
-                    self._speak(answer)
-                beep(self.settings, "done")
-                return
-            if self.mode == "edit":
-                command = self._maybe_clean(raw)
-                print("edit command: {}".format(command), flush=True)
-                result, problem = self._ollama_transform(command, self.selected_text)
-                if result is None:
-                    print(problem, flush=True)
-                    beep(self.settings, "error")
-                    if UI is not None:
-                        UI.set_status(problem)
-                        UI.show_main()
-                    return
-                wait_modifiers_released()
-                self.typer.ensure_target_foreground()
-                time.sleep(0.15)
-                # Selection should still be highlighted; typing/pasting
-                # replaces it. Paste is safest for long text.
-                if pyperclip is not None:
-                    pyperclip.copy(result)
-                    time.sleep(0.08)
-                    self.typer.send_ctrl_key(0x56)  # Ctrl+V
-                else:
-                    self.typer.type_text(result)
-                log_history(result[:500])
-                print("✓ edited: {}".format(result[:80]), flush=True)
-                beep(self.settings, "done")
-                return
-            raw = self._llm_cleanup(self._maybe_clean(raw))
-            snippets = load_snippets()
-            if raw.strip() in snippets:
-                raw = snippets[raw.strip()]
-            if self.settings.get("voice_commands", True):
-                ops = parse_commands(raw)
             else:
-                ops = [("text", raw)]
-            rendered, self.history = render_ops(ops, list(self.history))
-            backspaces = len(rendered) - len(rendered.lstrip("\x08"))
-            body = rendered[backspaces:]
-            body = post_process(body, self.settings.get("auto_punctuation", True)) if body.strip() else body
-            wait_modifiers_released()
-            if self.live_typed:
-                # Live mode: correct whatever is already on screen.
-                desired = (" " + body) if body and body[0] not in ".،؟!ء\n" else body
-                if backspaces:
-                    desired = self.live_typed[:max(0, len(self.live_typed) - backspaces)] + desired
-                self._reconcile_typed(desired)
-                self.live_typed = ""
-            else:
-                if backspaces:
-                    self.typer.backspace(backspaces)
-                if body:
-                    text = body if body[0] in ".،؟!ء\n" else " " + body
-                    self.typer.type_text(text)
-            if body:
-                self.history.append(body)
-                log_history(body)
-            print("✓ done: {}".format(body or "(command executed)"), flush=True)
+                print("✓ done: {} sentence(s) locked".format(self._locked_count), flush=True)
             beep(self.settings, "done")
         except Exception as exc:
             print("Something went wrong: {}".format(exc), flush=True)
@@ -1380,7 +1166,6 @@ class SimpleDictation:
             with self.lock:
                 self.state = "idle"
             print("Ready. Waiting for Ctrl+Alt+D…", flush=True)
-
 
 
 # ---------------------------------------------------------------------------
@@ -1487,19 +1272,13 @@ class ClipboardPage:
         opts = tk.Frame(self.root); opts.pack(pady=4)
         self.var_beep = tk.BooleanVar(value=bool(settings.get("beep", True)))
         self.var_auto = tk.BooleanVar(value=bool(settings.get("autostart", False)))
-        self.var_hold = tk.BooleanVar(value=bool(settings.get("hold_to_talk", False)))
         tk.Checkbutton(opts, text="صوت البداية والنهاية", variable=self.var_beep,
                        command=self._save_opts).pack(side="left", padx=4)
         tk.Checkbutton(opts, text="يشتغل مع الويندوز", variable=self.var_auto,
                        command=self._save_opts).pack(side="left", padx=4)
-        tk.Checkbutton(opts, text="اضغط مطولًا للتكلم", variable=self.var_hold,
-                       command=self._save_opts).pack(side="left", padx=4)
         opts2 = tk.Frame(self.root); opts2.pack(pady=2)
         self.var_clean = tk.BooleanVar(value=bool(settings.get("cleanup_fillers", True)))
-        self.var_live = tk.BooleanVar(value=bool(settings.get("live_typing", False)))
         tk.Checkbutton(opts2, text="شيل التردد والتكرار (أأأ…)", variable=self.var_clean,
-                       command=self._save_opts).pack(side="left", padx=4)
-        tk.Checkbutton(opts2, text="كتابة حية وانت بتتكلم", variable=self.var_live,
                        command=self._save_opts).pack(side="left", padx=4)
         opts3 = tk.Frame(self.root); opts3.pack(pady=2)
         tk.Label(opts3, text="وضع الإملاء:", font=("Segoe UI", 10)).pack(side="left", padx=4)
@@ -1509,18 +1288,11 @@ class ClipboardPage:
                        value="accuracy", command=self._save_opts).pack(side="left", padx=4)
         tk.Radiobutton(opts3, text="سرعة ⚡", variable=self.var_mode,
                        value="speed", command=self._save_opts).pack(side="left", padx=4)
-        opts4 = tk.Frame(self.root); opts4.pack(pady=2)
-        self.var_llm = tk.BooleanVar(value=bool(settings.get("llm_cleanup", False)))
-        self.var_tts = tk.BooleanVar(value=bool(settings.get("assistant_tts", False)))
-        tk.Checkbutton(opts4, text="تنضيف وترقيم بـ Qwen (اختياري)", variable=self.var_llm,
-                       command=self._save_opts).pack(side="left", padx=4)
-        tk.Checkbutton(opts4, text="المساعد يرد بصوت", variable=self.var_tts,
-                       command=self._save_opts).pack(side="left", padx=4)
         tk.Button(opts3, text="تصحيحاتي ✏️", font=("Segoe UI", 10),
                   command=self._open_corrections).pack(side="left", padx=8)
         tk.Label(self.root, text="قفل النافذة أو تصغيرها بيخفيها جنب الساعة (مش في شريط المهام ولا Alt+Tab)، والبرنامج شغال",
                  font=("Segoe UI", 9)).pack()
-        tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة  •  Ctrl+Alt+E لتحرير النص المحدد (لخص/ترجم/صحح)  •  Ctrl+Alt+A اسأل المساعد Qwen\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
+        tk.Label(self.root, text="Ctrl+Alt+D للإملاء — كل جملة بتتكتب وتتقفل لما تسكت لحظة  •  Ctrl+Alt+V للحافظة\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
                  font=("Segoe UI", 10), justify="center").pack(pady=2)
         frame = tk.Frame(self.root); frame.pack(fill="both", expand=True, padx=10, pady=8)
         self.listbox = tk.Listbox(frame, font=("Segoe UI", 11), activestyle="dotbox")
@@ -1674,49 +1446,17 @@ class ClipboardPage:
     def _save_opts(self):
         self.settings["beep"] = bool(self.var_beep.get())
         self.settings["autostart"] = bool(self.var_auto.get())
-        self.settings["hold_to_talk"] = bool(self.var_hold.get())
         self.settings["cleanup_fillers"] = bool(self.var_clean.get())
-        self.settings["live_typing"] = bool(self.var_live.get())
         self.settings["accuracy_mode"] = self.var_mode.get()
-        self.settings["llm_cleanup"] = bool(self.var_llm.get())
-        self.settings["assistant_tts"] = bool(self.var_tts.get())
-        self.settings["settings_version"] = 541
+        self.settings["settings_version"] = 550
         save_settings(self.settings)
         set_autostart(self.settings["autostart"])
-        log("options saved: beep={} autostart={} hold={} (hold applies next start)".format(
-            self.settings["beep"], self.settings["autostart"], self.settings["hold_to_talk"]))
+        log("options saved: beep={} autostart={}".format(
+            self.settings["beep"], self.settings["autostart"]))
 
     def run(self):
         self.root.mainloop()
 
-
-def start_hold_to_talk(app):
-    """Hold Ctrl+Alt+D to record, release to insert (option, default off)."""
-    pressed = set()
-    def on_press(key):
-        try:
-            name = key.char.lower() if getattr(key, "char", None) else str(key)
-        except Exception:
-            name = str(key)
-        pressed.add(name)
-        if "d" in pressed and any("ctrl" in k for k in pressed) and \
-           any("alt" in k for k in pressed) and app.state == "idle":
-            threading.Thread(target=app.toggle, daemon=True).start()
-    def on_release(key):
-        try:
-            name = key.char.lower() if getattr(key, "char", None) else str(key)
-        except Exception:
-            name = str(key)
-        was = "d" in pressed
-        pressed.discard(name)
-        if was and name == "d" and app.state == "recording":
-            threading.Thread(target=app.toggle, daemon=True).start()
-    listener = pynput_keyboard.Listener(on_press=on_press, on_release=on_release)
-    listener.start()
-    DIAG["hotkey_registered"] = "OK (hold-to-talk)"
-    DIAG["hotkey_method"] = "pynput hold"
-    log("hold-to-talk enabled")
-    return listener
 
 
 def main():
@@ -1727,7 +1467,7 @@ def main():
     hotkey_str = str(settings.get("hotkey", "ctrl+alt+d"))
     clip_hotkey = str(settings.get("clipboard_hotkey", "ctrl+alt+v"))
     smoke = "--smoke" in sys.argv
-    log("BolaBoard v5.4.1 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
+    log("BolaBoard v5.5.0 starting; hotkey={} clipboard={}".format(hotkey_str, clip_hotkey))
     if smoke:
         def _watchdog():
             time.sleep(25)
@@ -1744,14 +1484,9 @@ def main():
         except Exception as exc:
             log("clipboard page unavailable: {}".format(exc)); UI = None
     bindings = {}
-    if settings.get("hold_to_talk"):
-        start_hold_to_talk(app)  # press-and-hold instead of toggle
-    else:
-        bindings[hotkey_str] = app.toggle
+    bindings[hotkey_str] = app.toggle
     if UI is not None:
         bindings[clip_hotkey] = UI.show
-    bindings[str(settings.get("edit_hotkey", "ctrl+alt+e"))] = app.edit_toggle
-    bindings[str(settings.get("assistant_hotkey", "ctrl+alt+a"))] = app.assistant_toggle
     log("bindings: {}".format(list(bindings)))
     if bindings:
         start_hotkeys(bindings)
