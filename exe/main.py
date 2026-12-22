@@ -105,7 +105,7 @@ DEFAULT_SETTINGS = {
     "assistant_hotkey": "ctrl+alt+a",
     "assistant_tts": False,       # speak the assistant answer aloud
     "llm_cleanup": False,         # optional Qwen punctuation/cleanup pass
-    "settings_version": 541,
+    "settings_version": 560,
     "initial_prompt": "كلام باللهجة المصرية العامية زي ما بنتكلم في مصر، وممكن يكون فيه كلمات إنجليزي في النص. كلمات بتتقال كتير: BolaBoard، منظومة التمام، الموقف اليومي، مأمورية، مأمورية ثابتة، نبطشية، راحة، عارضة، سنوي، ملحق، تمام، AltStore، LiveContainer، واتوسي، آيفون، لابتوب.",
 }
 FALLBACKS = [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
@@ -152,12 +152,14 @@ def load_settings():
                 # v5.4 migration: live typing becomes default ON once,
                 # even if an old settings.json said false. Bola can turn
                 # it off again in the window and it will stay off.
-                if int(user.get("settings_version", 0) or 0) < 541:
-                    # v5.4.1: live typing forced ON in 5.4 was slow,
-                    # rewrote visible text and spun the fan. Back to OFF;
-                    # improved append-only version is opt-in in settings.
-                    settings["live_typing"] = False
-                    settings["settings_version"] = 541
+                if int(user.get("settings_version", 0) or 0) < 560:
+                    # v5.6: Bola asked to remove hold-to-talk, live typing,
+                    # assistant voice and Qwen cleanup from the window.
+                    # Force them OFF once; code stays dormant, UI hides them.
+                    for k in ("live_typing", "hold_to_talk",
+                              "assistant_tts", "llm_cleanup"):
+                        settings[k] = False
+                    settings["settings_version"] = 560
         except Exception as exc:
             print("Warning: could not read settings.json ({}). Using defaults.".format(exc))
     return settings
@@ -843,6 +845,30 @@ def start_hotkeys(bindings):
 
 
 # ---------------------------------------------------------------------------
+def split_audio_chunks(audio, sample_rate=16000, max_seconds=25):
+    """Split long audio into <=max_seconds chunks, cutting at the
+    quietest 0.3 s window in the last 40% before each boundary so words
+    are not sliced. Short audio returns [audio] unchanged."""
+    audio = np.asarray(audio, dtype=np.float32).flatten()
+    max_len = int(max_seconds * sample_rate)
+    if len(audio) <= max_len:
+        return [audio]
+    chunks, start = [], 0
+    while len(audio) - start > max_len:
+        lo = start + int(max_len * 0.6)
+        hi = start + max_len
+        win = max(1, int(0.3 * sample_rate))
+        seg = np.abs(audio[lo:hi])
+        # energy of each 0.3 s window via cumulative sum
+        csum = np.concatenate(([0.0], np.cumsum(seg, dtype=np.float64)))
+        energy = csum[win:] - csum[:-win]
+        cut = lo + int(np.argmin(energy)) + win // 2
+        chunks.append(audio[start:cut])
+        start = cut
+    chunks.append(audio[start:])
+    return [c for c in chunks if len(c) > sample_rate // 4]
+
+
 # Simple app: record -> stop -> transcribe once -> insert. No streaming.
 # ---------------------------------------------------------------------------
 class SimpleDictation:
@@ -928,24 +954,53 @@ class SimpleDictation:
             return {"beam_size": int(self.settings.get("beam_size", 2)),
                     "temperature": 0, "condition_on_previous_text": False,
                     "vad_parameters": {"min_silence_duration_ms": 300}}
+        # v5.6: temperature ladder (6 retries) + conditioning on previous
+        # text made LONG dictation slow and dropped/repeated parts.
         return {"beam_size": 5, "best_of": 5,
-                "temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
-                "condition_on_previous_text": True,
+                "temperature": [0.0, 0.2],
+                "condition_on_previous_text": False,
                 # gentler VAD: do not clip a quiet first word
                 "vad_parameters": {"threshold": 0.35,
                                    "min_silence_duration_ms": 500,
                                    "speech_pad_ms": 400}}
 
-    def _transcribe_audio(self, audio, beam=None):
+    def _transcribe_one(self, audio, beam=None, prompt=None):
         language = self.settings.get("language", "ar")
         if isinstance(language, str) and language.lower() == "auto":
             language = None
         segments, _ = self.model.transcribe(
-            preprocess_audio(audio, SAMPLE_RATE), language=language,
+            audio, language=language,
             vad_filter=True, without_timestamps=True,
-            initial_prompt=self._prompt(), no_speech_threshold=0.6,
-            **self._decode_params(beam))
+            initial_prompt=prompt if prompt is not None else self._prompt(),
+            no_speech_threshold=0.6, **self._decode_params(beam))
         return "".join(s.text for s in segments).strip()
+
+    def _transcribe_audio(self, audio, beam=None):
+        """Long dictation: split into <=25 s chunks at the quietest point
+        near each boundary and decode each once. Whisper's window is 30 s;
+        one giant pass over minutes of speech drops parts and is slow.
+        Chunking = completeness + no re-decode (Wispr-style segmentation,
+        done locally after stop instead of streaming to cloud)."""
+        audio = preprocess_audio(audio, SAMPLE_RATE)
+        chunks = split_audio_chunks(audio, SAMPLE_RATE)
+        if len(chunks) == 1:
+            return self._transcribe_one(chunks[0], beam)
+        log("long dictation: {:.0f}s -> {} chunks".format(
+            len(audio) / SAMPLE_RATE, len(chunks)))
+        parts, tail = [], ""
+        for i, chunk in enumerate(chunks):
+            prompt = self._prompt()
+            if tail:  # context continuity without condition_on_previous_text
+                prompt = ((prompt or "") + " " + tail).strip()
+            t0 = time.time()
+            text = self._transcribe_one(chunk, beam, prompt=prompt)
+            log("chunk {}/{} {:.0f}s -> {} chars in {:.1f}s".format(
+                i + 1, len(chunks), len(chunk) / SAMPLE_RATE,
+                len(text), time.time() - t0))
+            if text:
+                parts.append(text)
+                tail = " ".join(text.split()[-12:])
+        return " ".join(parts).strip()
 
     def _maybe_clean(self, text):
         if self.settings.get("cleanup_fillers", True):
@@ -1487,19 +1542,13 @@ class ClipboardPage:
         opts = tk.Frame(self.root); opts.pack(pady=4)
         self.var_beep = tk.BooleanVar(value=bool(settings.get("beep", True)))
         self.var_auto = tk.BooleanVar(value=bool(settings.get("autostart", False)))
-        self.var_hold = tk.BooleanVar(value=bool(settings.get("hold_to_talk", False)))
         tk.Checkbutton(opts, text="صوت البداية والنهاية", variable=self.var_beep,
                        command=self._save_opts).pack(side="left", padx=4)
         tk.Checkbutton(opts, text="يشتغل مع الويندوز", variable=self.var_auto,
                        command=self._save_opts).pack(side="left", padx=4)
-        tk.Checkbutton(opts, text="اضغط مطولًا للتكلم", variable=self.var_hold,
-                       command=self._save_opts).pack(side="left", padx=4)
         opts2 = tk.Frame(self.root); opts2.pack(pady=2)
         self.var_clean = tk.BooleanVar(value=bool(settings.get("cleanup_fillers", True)))
-        self.var_live = tk.BooleanVar(value=bool(settings.get("live_typing", False)))
         tk.Checkbutton(opts2, text="شيل التردد والتكرار (أأأ…)", variable=self.var_clean,
-                       command=self._save_opts).pack(side="left", padx=4)
-        tk.Checkbutton(opts2, text="كتابة حية وانت بتتكلم", variable=self.var_live,
                        command=self._save_opts).pack(side="left", padx=4)
         opts3 = tk.Frame(self.root); opts3.pack(pady=2)
         tk.Label(opts3, text="وضع الإملاء:", font=("Segoe UI", 10)).pack(side="left", padx=4)
@@ -1509,18 +1558,11 @@ class ClipboardPage:
                        value="accuracy", command=self._save_opts).pack(side="left", padx=4)
         tk.Radiobutton(opts3, text="سرعة ⚡", variable=self.var_mode,
                        value="speed", command=self._save_opts).pack(side="left", padx=4)
-        opts4 = tk.Frame(self.root); opts4.pack(pady=2)
-        self.var_llm = tk.BooleanVar(value=bool(settings.get("llm_cleanup", False)))
-        self.var_tts = tk.BooleanVar(value=bool(settings.get("assistant_tts", False)))
-        tk.Checkbutton(opts4, text="تنضيف وترقيم بـ Qwen (اختياري)", variable=self.var_llm,
-                       command=self._save_opts).pack(side="left", padx=4)
-        tk.Checkbutton(opts4, text="المساعد يرد بصوت", variable=self.var_tts,
-                       command=self._save_opts).pack(side="left", padx=4)
         tk.Button(opts3, text="تصحيحاتي ✏️", font=("Segoe UI", 10),
                   command=self._open_corrections).pack(side="left", padx=8)
         tk.Label(self.root, text="قفل النافذة أو تصغيرها بيخفيها جنب الساعة (مش في شريط المهام ولا Alt+Tab)، والبرنامج شغال",
                  font=("Segoe UI", 9)).pack()
-        tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة  •  Ctrl+Alt+E لتحرير النص المحدد (لخص/ترجم/صحح)  •  Ctrl+Alt+A اسأل المساعد Qwen\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
+        tk.Label(self.root, text="Ctrl+Alt+D للإملاء  •  Ctrl+Alt+V للحافظة\nدوس على أي حاجة عشان تدخلها في البرنامج اللي كنت فيه، ودوس مرتين للتثبيت 📌",
                  font=("Segoe UI", 10), justify="center").pack(pady=2)
         frame = tk.Frame(self.root); frame.pack(fill="both", expand=True, padx=10, pady=8)
         self.listbox = tk.Listbox(frame, font=("Segoe UI", 11), activestyle="dotbox")
@@ -1674,13 +1716,13 @@ class ClipboardPage:
     def _save_opts(self):
         self.settings["beep"] = bool(self.var_beep.get())
         self.settings["autostart"] = bool(self.var_auto.get())
-        self.settings["hold_to_talk"] = bool(self.var_hold.get())
+        self.settings["hold_to_talk"] = False
         self.settings["cleanup_fillers"] = bool(self.var_clean.get())
-        self.settings["live_typing"] = bool(self.var_live.get())
+        self.settings["live_typing"] = False
         self.settings["accuracy_mode"] = self.var_mode.get()
-        self.settings["llm_cleanup"] = bool(self.var_llm.get())
-        self.settings["assistant_tts"] = bool(self.var_tts.get())
-        self.settings["settings_version"] = 541
+        self.settings["llm_cleanup"] = False
+        self.settings["assistant_tts"] = False
+        self.settings["settings_version"] = 560
         save_settings(self.settings)
         set_autostart(self.settings["autostart"])
         log("options saved: beep={} autostart={} hold={} (hold applies next start)".format(
@@ -1750,8 +1792,8 @@ def main():
         bindings[hotkey_str] = app.toggle
     if UI is not None:
         bindings[clip_hotkey] = UI.show
-    bindings[str(settings.get("edit_hotkey", "ctrl+alt+e"))] = app.edit_toggle
-    bindings[str(settings.get("assistant_hotkey", "ctrl+alt+a"))] = app.assistant_toggle
+    # v5.6: Qwen edit/assistant hotkeys unregistered (Bola: Qwen not
+    # working well); code kept dormant for a possible later retry.
     log("bindings: {}".format(list(bindings)))
     if bindings:
         start_hotkeys(bindings)

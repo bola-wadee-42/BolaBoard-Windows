@@ -1,4 +1,4 @@
-name: Build BolaBoard EXE v5.4
+name: Build BolaBoard EXE v5.6
 on:
   workflow_dispatch:
   push:
@@ -24,6 +24,8 @@ jobs:
           python -m pip install pyinstaller
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python exe/test_cleanup.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python exe/test_long.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -c "import faster_whisper, ctranslate2, sounddevice, pynput, tkinter; print('imports ok')"
           if ($LASTEXITCODE -ne 0) { exit 1 }
