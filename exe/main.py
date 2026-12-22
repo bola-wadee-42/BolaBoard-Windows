@@ -1059,8 +1059,11 @@ class SimpleDictation:
         failed = [i + 1 for i in sorted(results) if not results[i]]
         if failed:
             log("WARNING chunks {} empty/failed; typing the rest".format(failed))
-            print("⚠ جزء من الكلام ما اتسمعش (قطعة {}), "
-                  "وكتبت الباقي".format(failed), flush=True)
+            try:
+                print("WARNING chunk {} missing; typed the rest".format(failed),
+                      flush=True)
+            except Exception:
+                pass
         log("long dictation done: {} chunks in {:.1f}s".format(
             len(chunks), time.time() - t_all))
         return " ".join(results[i] for i in sorted(results)
