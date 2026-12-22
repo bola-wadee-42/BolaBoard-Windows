@@ -383,7 +383,18 @@ def render_ops(ops, history):
                     history.pop()
         elif kind in ("del_sentence", "del_chunk"):
             if doc.strip():
-                delete_chars(len(doc))
+                # v5.7.1: delete only the LAST sentence of this
+                # dictation, never the whole document. No punctuation
+                # in a long doc: cap at the last 20 words.
+                body = doc.rstrip()
+                cut = max(body.rfind(c) for c in ".؟!…\n")
+                if cut >= 0:
+                    delete_chars(len(doc) - (cut + 1))
+                elif len(body.split()) > 20:
+                    keep = " ".join(body.split()[:-20])
+                    delete_chars(len(doc) - len(keep))
+                else:
+                    delete_chars(len(doc))
             elif history:
                 delete_chars(len(history.pop()))
     return "\x08" * backspaces + doc, history
@@ -1023,7 +1034,7 @@ class SimpleDictation:
         audio = preprocess_audio(audio, SAMPLE_RATE)
         chunks = split_audio_chunks(audio, SAMPLE_RATE)
         if len(chunks) == 1:
-            return self._transcribe_one(chunks[0], beam)
+            return self._transcribe_chunk_rescue(chunks[0], beam, 0, 1)
         log("long dictation: {:.0f}s -> {} chunks".format(
             len(audio) / SAMPLE_RATE, len(chunks)))
         # Decode chunks in parallel (CTranslate2 num_workers=2 on CUDA,
@@ -1036,17 +1047,44 @@ class SimpleDictation:
         def work(i_chunk):
             i, chunk = i_chunk
             t0 = time.time()
-            text = self._transcribe_one(chunk, beam)
+            # v5.7.1 rescue: one failed chunk must not lose the whole
+            # dictation — retry it once, keep every chunk that worked.
+            text = self._transcribe_chunk_rescue(chunk, beam, i, len(chunks))
             log("chunk {}/{} {:.0f}s -> {} chars in {:.1f}s".format(
                 i + 1, len(chunks), len(chunk) / SAMPLE_RATE,
                 len(text), time.time() - t0))
             return i, text
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = dict(pool.map(work, enumerate(chunks)))
+        failed = [i + 1 for i in sorted(results) if not results[i]]
+        if failed:
+            log("WARNING chunks {} empty/failed; typing the rest".format(failed))
+            print("⚠ جزء من الكلام ما اتسمعش (قطعة {}), "
+                  "وكتبت الباقي".format(failed), flush=True)
         log("long dictation done: {} chunks in {:.1f}s".format(
             len(chunks), time.time() - t_all))
         return " ".join(results[i] for i in sorted(results)
                         if results[i]).strip()
+
+    def _transcribe_chunk_rescue(self, chunk, beam, i, total):
+        """Transcribe one chunk; on error or suspicious empty result
+        retry once. Returns '' only if both attempts fail/empty."""
+        for attempt in (1, 2):
+            try:
+                text = self._transcribe_one(chunk, beam)
+            except Exception as e:
+                log("chunk {}/{} attempt {} FAILED: {!r}".format(
+                    i + 1, total, attempt, e))
+                continue
+            if text:
+                return text
+            # empty from a long chunk is suspicious (silence is short);
+            # retry once, then accept empty
+            if attempt == 1 and len(chunk) > 3 * SAMPLE_RATE:
+                log("chunk {}/{} empty, retrying once".format(i + 1, total))
+                continue
+            return ""
+        return ""
 
     def _maybe_clean(self, text):
         if self.settings.get("cleanup_fillers", True):

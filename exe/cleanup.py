@@ -43,15 +43,50 @@ def _is_hesitation(token):
     return False
 
 
+_SENTENCE_END = ".؟!…\n"
+
+
+def _apply_self_correction(text):
+    """«... لا قصدي X» replaces only the last sentence/phrase before
+    the marker with X. Earlier sentences are kept verbatim. With no
+    sentence punctuation, at most the last 8 words before the marker
+    are dropped, so a long dictation can never be wiped by one قصدي.
+    A marker at the very start («قصدي أقول...») just drops the marker.
+    «أنا قصدي واضح» (no لا/استنى, not at start) never triggers."""
+    # marker must be at start, or preceded by لا / استنى
+    m = re.search(
+        r"(?:(?<=^)|\s)(لا\s+(?:استنى\s+|استني\s+)?|استنى\s+|استني\s+)?"
+        r"(?:قصدي|أقصد|اقصد)\s+(.+)$", text, re.DOTALL)
+    if not m or not m.group(2).strip():
+        return text
+    if m.start() > 0 and not m.group(1):
+        return text  # bare قصدي mid-sentence = meaningful, keep
+    replacement = m.group(2).strip()
+    before = text[:m.start()].rstrip()
+    if not before:
+        return replacement
+    # keep everything up to the last sentence boundary before marker
+    cut = max(before.rfind(c) for c in _SENTENCE_END)
+    head = before[:cut + 1].strip() if cut >= 0 else ""
+    segment = before[cut + 1:].strip()
+    seg_words = segment.split()
+    if len(seg_words) > 12:
+        # no/short punctuation: drop only the last phrase (<=8 words)
+        keep = " ".join(seg_words[:-8])
+        head = (head + " " + keep).strip()
+    return (head + " " + replacement).strip() if head else replacement
+
+
 def clean_fillers(text):
     if not text:
         return text
-    # 0) spoken self-correction (Wispr-style): «هنروح بكرة لا استنى قصدي
-    #    بعده» -> keep only what follows the correction marker. Only the
-    #    explicit markers قصدي / أقصد trigger this, nothing is guessed.
-    m = re.search(r"^(?:لا\s+)?(?:استنى\s+|استني\s+)?(?:قصدي|أقصد|اقصد)\s+(.+)$", text.strip()) or re.search(r"\sلا\s+(?:استنى\s+|استني\s+)?(?:قصدي|أقصد|اقصد)\s+(.+)$", text.strip())
-    if m and len(m.group(1).split()) >= 1:
-        text = m.group(1).strip()
+    # 0) spoken self-correction (Wispr-style), SCOPED (v5.7.1): «هنروح
+    #    بكرة لا استنى قصدي بعده» -> «بعده». Only explicit markers
+    #    قصدي / أقصد trigger it, and it may only replace the current
+    #    sentence / immediately preceding phrase — never the whole
+    #    dictation. (Bug: «لا قصدي» at 80% of a 160-word dictation
+    #    deleted everything before it.)
+    text = _apply_self_correction(text.strip())
     words = text.split()
     if len(words) <= 1:
         # lone «آه» / «لا» is an answer, keep it; lone «أأأ» is not

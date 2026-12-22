@@ -1,4 +1,4 @@
-name: Build BolaBoard EXE v5.7
+name: Build BolaBoard EXE v5.7.1
 on:
   workflow_dispatch:
   push:
@@ -28,6 +28,8 @@ jobs:
           python exe/test_long.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python exe/test_v57.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python exe/test_v571.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -c "import faster_whisper, ctranslate2, sounddevice, pynput, tkinter; print('imports ok')"
           if ($LASTEXITCODE -ne 0) { exit 1 }
