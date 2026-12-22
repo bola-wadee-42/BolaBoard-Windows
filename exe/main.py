@@ -105,7 +105,7 @@ DEFAULT_SETTINGS = {
     "assistant_hotkey": "ctrl+alt+a",
     "assistant_tts": False,       # speak the assistant answer aloud
     "llm_cleanup": False,         # optional Qwen punctuation/cleanup pass
-    "settings_version": 560,
+    "settings_version": 570,
     "initial_prompt": "كلام باللهجة المصرية العامية زي ما بنتكلم في مصر، وممكن يكون فيه كلمات إنجليزي في النص. كلمات بتتقال كتير: BolaBoard، منظومة التمام، الموقف اليومي، مأمورية، مأمورية ثابتة، نبطشية، راحة، عارضة، سنوي، ملحق، تمام، AltStore، LiveContainer، واتوسي، آيفون، لابتوب.",
 }
 FALLBACKS = [("large-v3-turbo", "cuda", "float16"), ("small", "cpu", "int8")]
@@ -845,6 +845,36 @@ def start_hotkeys(bindings):
 
 
 # ---------------------------------------------------------------------------
+BUILTIN_HOTWORDS = ["BolaBoard", "منظومة التمام", "الموقف اليومي",
+                    "مأمورية ثابتة", "نبطشية", "AltStore",
+                    "LiveContainer", "واتوسي"]
+
+
+def build_hotwords(vocab, corrections, cap_terms=40, cap_chars=300):
+    """Personal dictionary for faster-whisper `hotwords`.
+
+    Research (2026): initial_prompt only reaches the FIRST 30 s window
+    when condition_on_previous_text=False, while hotwords are injected
+    into EVERY window — that is why names deep in a long dictation
+    kept coming out wrong. Keep the list short: hotwords+prompt share
+    a ~223-token decoder budget and an over-long list can silently
+    return zero segments, so cap terms and characters hard."""
+    terms, seen = [], set()
+    pool = list(BUILTIN_HOTWORDS) + list(vocab or []) + \
+        [v for v in (corrections or {}).values() if v]
+    for term in pool:
+        term = str(term).strip()
+        if not term or term.lower() in seen:
+            continue
+        if len(terms) >= cap_terms:
+            break
+        if len(" ".join(terms + [term])) > cap_chars:
+            continue
+        seen.add(term.lower())
+        terms.append(term)
+    return " ".join(terms) or None
+
+
 def split_audio_chunks(audio, sample_rate=16000, max_seconds=25):
     """Split long audio into <=max_seconds chunks, cutting at the
     quietest 0.3 s window in the last 40% before each boundary so words
@@ -914,7 +944,8 @@ class SimpleDictation:
             try:
                 print("Loading speech model '{}' on {} ({}) ...".format(m_name, m_dev, m_comp), flush=True)
                 print("(First run only: downloads ~1.6 GB from Hugging Face. After that: offline.)", flush=True)
-                self.model = WhisperModel(m_name, device=m_dev, compute_type=m_comp)
+                self.model = WhisperModel(m_name, device=m_dev, compute_type=m_comp,
+                                          num_workers=2 if m_dev == "cuda" else 1)
                 log("Model ready ({} on {})".format(m_name, m_dev))
                 try:  # warm-up: first real dictation skips CUDA kernel init
                     list(self.model.transcribe(
@@ -933,15 +964,15 @@ class SimpleDictation:
         self.frames.append(indata.copy())
 
     def _prompt(self):
-        prompt = self.settings.get("initial_prompt") or ""
-        extra = list(load_vocab())
-        # words Bola corrected before bias recognition toward the fix
-        for right in load_corrections().values():
-            if right and right not in extra:
-                extra.append(right)
-        if extra:
-            prompt = (prompt + " كلمات مهمة: " + "، ".join(extra[:60])).strip()
-        return prompt or None
+        # Style sentence only. The word list moved to hotwords (every
+        # window, not just the first) and a long prompt+hotwords can
+        # blow the shared 223-token budget and drop whole segments.
+        prompt = (self.settings.get("initial_prompt") or "").strip()
+        first = prompt.split(".")[0].strip()
+        return (first + ".") if first else None
+
+    def _hotwords(self):
+        return build_hotwords(load_vocab(), load_corrections())
 
     def _decode_params(self, beam=None):
         """سرعة/دقة: accuracy = beam 5 + temperature fallback + context;
@@ -949,16 +980,23 @@ class SimpleDictation:
         if beam is not None:
             return {"beam_size": int(beam), "temperature": 0,
                     "condition_on_previous_text": False,
-                    "vad_parameters": {"min_silence_duration_ms": 300}}
+                    "repetition_penalty": 1.1, "no_repeat_ngram_size": 4,
+                    "vad_parameters": {"threshold": 0.35,
+                                       "min_silence_duration_ms": 500,
+                                       "speech_pad_ms": 400}}
         if str(self.settings.get("accuracy_mode", "accuracy")).lower() == "speed":
             return {"beam_size": int(self.settings.get("beam_size", 2)),
                     "temperature": 0, "condition_on_previous_text": False,
-                    "vad_parameters": {"min_silence_duration_ms": 300}}
+                    "repetition_penalty": 1.1, "no_repeat_ngram_size": 4,
+                    "vad_parameters": {"threshold": 0.35,
+                                       "min_silence_duration_ms": 500,
+                                       "speech_pad_ms": 400}}
         # v5.6: temperature ladder (6 retries) + conditioning on previous
         # text made LONG dictation slow and dropped/repeated parts.
         return {"beam_size": 5, "best_of": 5,
                 "temperature": [0.0, 0.2],
                 "condition_on_previous_text": False,
+                "repetition_penalty": 1.1, "no_repeat_ngram_size": 4,
                 # gentler VAD: do not clip a quiet first word
                 "vad_parameters": {"threshold": 0.35,
                                    "min_silence_duration_ms": 500,
@@ -972,6 +1010,7 @@ class SimpleDictation:
             audio, language=language,
             vad_filter=True, without_timestamps=True,
             initial_prompt=prompt if prompt is not None else self._prompt(),
+            hotwords=self._hotwords(),
             no_speech_threshold=0.6, **self._decode_params(beam))
         return "".join(s.text for s in segments).strip()
 
@@ -987,20 +1026,27 @@ class SimpleDictation:
             return self._transcribe_one(chunks[0], beam)
         log("long dictation: {:.0f}s -> {} chunks".format(
             len(audio) / SAMPLE_RATE, len(chunks)))
-        parts, tail = [], ""
-        for i, chunk in enumerate(chunks):
-            prompt = self._prompt()
-            if tail:  # context continuity without condition_on_previous_text
-                prompt = ((prompt or "") + " " + tail).strip()
+        # Decode chunks in parallel (CTranslate2 num_workers=2 on CUDA,
+        # weights shared in VRAM): long dictation wall time roughly
+        # halves vs one-by-one. No tail-context dependency between
+        # chunks — hotwords carry the personal dictionary into every
+        # chunk instead. Order is preserved by index.
+        from concurrent.futures import ThreadPoolExecutor
+        t_all = time.time()
+        def work(i_chunk):
+            i, chunk = i_chunk
             t0 = time.time()
-            text = self._transcribe_one(chunk, beam, prompt=prompt)
+            text = self._transcribe_one(chunk, beam)
             log("chunk {}/{} {:.0f}s -> {} chars in {:.1f}s".format(
                 i + 1, len(chunks), len(chunk) / SAMPLE_RATE,
                 len(text), time.time() - t0))
-            if text:
-                parts.append(text)
-                tail = " ".join(text.split()[-12:])
-        return " ".join(parts).strip()
+            return i, text
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = dict(pool.map(work, enumerate(chunks)))
+        log("long dictation done: {} chunks in {:.1f}s".format(
+            len(chunks), time.time() - t_all))
+        return " ".join(results[i] for i in sorted(results)
+                        if results[i]).strip()
 
     def _maybe_clean(self, text):
         if self.settings.get("cleanup_fillers", True):
