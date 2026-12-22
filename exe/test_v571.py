@@ -18,7 +18,7 @@ assert "هنروح" not in out
 assert c("هنروح بكرة لا استنى قصدي بعده") == "بعده"
 assert c("قصدي أقول إن الشغل خلص") == "أقول إن الشغل خلص"
 assert c("أنا قصدي واضح من الأول") == "أنا قصدي واضح من الأول"
-print("scoped قصدي OK: 160-word dictation keeps", len(c(long160).split()), "words")
+print("scoped qasdi OK: 160-word dictation keeps", len(c(long160).split()), "words")
 
 # --- del_sentence deletes only last sentence (extract render_ops) ---
 src = pathlib.Path(__file__).with_name("main.py").read_text(encoding="utf-8")
@@ -86,7 +86,7 @@ out = app._transcribe_audio([chunk(i) for i in range(9)])
 for i in (0, 1, 2, 3, 4, 5, 7, 8):
     assert "نص%d" % i in out, (i, out)
 assert app.calls[6] == 2 and app.calls[2] == 2, app.calls  # retried once
-print("chunk rescue OK: 8/9 chunks typed despite chunk 7 exploding:", out)
+print("chunk rescue OK: 8/9 chunks typed despite chunk 7 exploding")
 
 # transient failure recovers fully
 plan = {0: ["BOOM", "تمام"], 1: ["خلص"]}
